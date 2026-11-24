@@ -14,8 +14,15 @@ class TwoLineDelegate(QStyledItemDelegate):
     """单元格文字最多 max_lines 行，超出的在最后一行末尾用省略号。
     行高固定（uniformRowHeights 仍可开启），保证大列表滚动性能。"""
 
-    def __init__(self, parent=None, max_lines=2, min_height=0, pad=2,
-                 elide_modes=None, default_elide=Qt.ElideRight):
+    def __init__(
+        self,
+        parent=None,
+        max_lines=2,
+        min_height=0,
+        pad=2,
+        elide_modes=None,
+        default_elide=Qt.ElideRight,
+    ):
         super().__init__(parent)
         self.max_lines = max_lines
         self.min_height = min_height
@@ -23,7 +30,6 @@ class TwoLineDelegate(QStyledItemDelegate):
         # 列号 -> 省略方向，例如 {1: Qt.ElideLeft}
         self.elide_modes = elide_modes or {}
         self.default_elide = default_elide
-
 
     def _line_ranges(self, text, width, font):
         """返回每行的 (start, length)，最多多取一行用于判断是否有剩余"""

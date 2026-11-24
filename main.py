@@ -27,12 +27,16 @@ from PyQt5.QtWidgets import (
     QMenu,
     QTabWidget,
     QDialog,
+    QSystemTrayIcon,
 )
+
 
 import shutil
 from PyQt5.QtCore import QThread, pyqtSignal, QTimer, Qt, QUrl, QSize, QEvent
 
 from app_settings import load_settings, save_settings, SettingsDialog
+from notifier import ToastNotifier
+
 from PyQt5.QtGui import (
     QColor,
     QFont,
@@ -47,6 +51,8 @@ from PyQt5.QtGui import (
 from thumb_loader import thumb_path, unescape_map_name
 
 from ui_delegates import TwoLineDelegate  # 新增
+
+from toast_ui import ToastManager
 
 
 from map_meta import (
@@ -373,6 +379,35 @@ class DDNetMonitor(QMainWindow):
         self.settings = settings or load_settings(SETTINGS_FILE)
         self.main_player = (self.settings.get("player") or "").strip()
 
+        # ---- 上线推送 ----
+        self._notified_online = set()
+        self._offline_streak = {}  # name -> 连续几次没看到
+
+        self.tray = QSystemTrayIcon(self)
+        icon_path = os.path.join(os.path.dirname(SETTINGS_FILE), "icon.png")
+        icon = QIcon(icon_path) if os.path.exists(icon_path) else QIcon()
+        if icon.isNull():
+            pm = QPixmap(32, 32)
+            pm.fill(QColor("#2ecc71"))
+            icon = QIcon(pm)
+        self.tray.setIcon(icon)
+        self.tray.setToolTip("DDnetGI")
+        self.tray.show()
+
+        self.toast_ui = ToastManager(
+            max_toasts=5,
+            scale=int(self.settings.get("toast_scale", 100)),
+        )
+
+        self.notifier = ToastNotifier(
+            max_toasts=5,
+            tray=self.tray,
+            log_path=os.path.join(os.path.dirname(SETTINGS_FILE), "notify.log"),
+            ui_func=self.toast_ui.show,
+            show_in_app=True,
+        )
+        self.notifier.log("app started")
+
         self.setWindowTitle("DDnetGI")
         self.resize(1980, 950)
         self._frame_count = 0
@@ -499,6 +534,9 @@ class DDNetMonitor(QMainWindow):
         self.settings_btn = QPushButton("⚙ 设置")
         self.settings_btn.clicked.connect(self._open_settings)
         tl.addWidget(self.settings_btn)
+        self.test_notify_btn = QPushButton("🔔 测试")
+        self.test_notify_btn.clicked.connect(self._test_notification)
+        tl.addWidget(self.test_notify_btn)
 
         # ---- 三栏 ----
         main_splitter = QSplitter(Qt.Horizontal)
@@ -696,8 +734,14 @@ class DDNetMonitor(QMainWindow):
         self.crawler.start()
 
     def _open_settings(self):
-        dlg = SettingsDialog(self.settings, self)
+        old_scale = int(self.settings.get("toast_scale", 100))
+        dlg = SettingsDialog(
+            self.settings, self, preview_func=self._preview_toast_scale
+        )
         if dlg.exec_() != QDialog.Accepted:
+            # 取消：恢复原来的大小并关掉预览
+            self.toast_ui.set_scale(old_scale)
+            self._close_preview_card()
             return
         new = dlg.values()
         save_settings(SETTINGS_FILE, new)
@@ -725,7 +769,59 @@ class DDNetMonitor(QMainWindow):
         else:
             self._update_title()
 
+        # 监听名单可能变了，清掉旧标记，下次刷新按新名单判断
+        self._notified_online.clear()
         self.status_label.setText("设置已保存")
+        # 通知大小可能变了
+        self.toast_ui.set_scale(new.get("toast_scale", 100))
+        self._close_preview_card()
+
+        # 立即发一条测试通知，方便确认通道是否可用
+        self.notifier.show(
+            "DDnetGI 设置已保存",
+            "看到这条说明上线推送可用",
+            seconds=5,
+        )
+
+    def _preview_toast_scale(self, pct):
+        """滑块拖动回调：防抖后弹一张预览卡片"""
+        self.toast_ui.set_scale(pct)
+        self._preview_pct = pct
+
+        if not hasattr(self, "_preview_timer"):
+            self._preview_timer = QTimer(self)
+            self._preview_timer.setSingleShot(True)
+            self._preview_timer.setInterval(120)  # 拖动时 120ms 防抖
+            self._preview_timer.timeout.connect(self._show_preview_card)
+
+        self._preview_timer.start()
+
+    def _show_preview_card(self):
+        self._close_preview_card()
+        pct = getattr(self, "_preview_pct", 100)
+        if pct <= 0:
+            return
+        self._preview_card = self.toast_ui.show_now(
+            "通知大小预览",
+            f"当前大小 {pct}%，松开滑块后继续拖动可实时查看",
+            seconds=3,
+        )
+
+    def _close_preview_card(self):
+        card = getattr(self, "_preview_card", None)
+        if card is not None:
+            try:
+                card.close()
+            except Exception:
+                pass
+        self._preview_card = None
+
+    def _test_notification(self):
+        self.notifier.show(
+            "DDnetGI 测试通知",
+            "如果你看到这条，说明推送通道正常",
+            seconds=5,
+        )
 
     # ========== FPS ==========
     def eventFilter(self, obj, event):
@@ -772,9 +868,10 @@ class DDNetMonitor(QMainWindow):
             return
 
         self.servers_data = servers
-        self._update_type_filter_options()  # ← 新增：每次拿到新数据重建类型列表
+        self._update_type_filter_options()
         self._refresh_server_tree()
         self._build_online_index()
+        self._check_online_notifications()
 
         sig = hash(json.dumps(player, sort_keys=True, ensure_ascii=False))
         if sig != self._player_sig:
@@ -817,6 +914,90 @@ class DDNetMonitor(QMainWindow):
                     if pname:
                         self._online_players.setdefault(pname, []).append((sk, info))
 
+    def _check_online_notifications(self):
+        """监听玩家「离线 → 在线」时推一次 Windows 通知；离线不推"""
+        if not self.settings.get("notify_enabled", True):
+            return
+
+        watched = self.settings.get("notify_players") or []
+        if isinstance(watched, str):
+            watched = [p for p in watched.replace("，", ",").split(",") if p]
+        watched = [w.strip() for w in watched if w and w.strip()]
+        if not watched:
+            self.notifier.log("check: 监听名单为空")
+            return
+
+        seconds = int(self.settings.get("toast_seconds", 10) or 0)
+
+        # DDNet 玩家名大小写敏感，这里用 lower 兜一层
+        online_lower = {k.lower(): k for k in self._online_players}
+        matched = {}
+        for w in watched:
+            actual = online_lower.get(w.lower())
+            if actual:
+                matched[w] = actual
+
+        online_now = set(matched)
+        self.notifier.log(
+            f"check: watched={watched} online={sorted(online_now)} "
+            f"notified={sorted(self._notified_online)}"
+        )
+        for name in sorted(online_now - self._notified_online):
+            entries = self._online_players.get(matched[name]) or []
+            servers = []
+            for _sk, info in entries:
+                sname = (info or {}).get("name") or ""
+                if sname and sname not in servers:
+                    servers.append(sname)
+            msg = (
+                "所在服务器：" + "、".join(servers[:3]) if servers else "DDraceNetwork"
+            )
+            self.notifier.show(f"🟢 {name} 已上线", msg, seconds=seconds)
+
+        # 防抖：连续 2 次（约 2 个刷新周期）都看不到，才认为真的离线
+        # 只掉一帧不算离线，避免网络抖动导致反复推送
+        for name in list(self._notified_online):
+            if name in online_now:
+                self._offline_streak[name] = 0
+            else:
+                self._offline_streak[name] = self._offline_streak.get(name, 0) + 1
+                if self._offline_streak[name] >= 2:
+                    self._notified_online.discard(name)
+                    self._offline_streak[name] = 0
+
+        # 把本次在线的人记为“已推过”（不会因为掉一帧被清掉）
+        self._notified_online |= online_now
+        self.notifier.log(f"check-done notified={sorted(self._notified_online)}")
+
+    def _toggle_notify_player(self, pname):
+        """好友右键：切换是否推送该玩家上线"""
+        if not pname:
+            return
+        names = list(self.settings.get("notify_players") or [])
+        if isinstance(names, str):
+            names = [p for p in names.replace("，", ",").split(",") if p]
+
+        if pname in names:
+            names.remove(pname)
+            self._notified_online.discard(pname)
+            msg = f"已取消上线推送：{pname}"
+        else:
+            names.append(pname)
+            msg = f"已添加上线推送：{pname}"
+
+        self.settings["notify_players"] = names
+        save_settings(SETTINGS_FILE, self.settings)
+        self.status_label.setText(msg)
+
+    def _remove_notify_player(self, pname):
+        """取消收藏好友时，顺手移除推送"""
+        names = list(self.settings.get("notify_players") or [])
+        if pname in names:
+            names.remove(pname)
+            self.settings["notify_players"] = names
+            save_settings(SETTINGS_FILE, self.settings)
+        self._notified_online.discard(pname)
+
     # ========== 切换玩家 ==========
     def _switch_player(self, name):
         if not name:
@@ -851,6 +1032,7 @@ class DDNetMonitor(QMainWindow):
             return
         if pname in self.fav_players:
             self.fav_players.discard(pname)
+            self._remove_notify_player(pname)
             msg = f"已取消收藏玩家 {pname}"
         else:
             self.fav_players.add(pname)
@@ -996,7 +1178,7 @@ class DDNetMonitor(QMainWindow):
 
     def _apply_name_filter(self):
         if self.servers_data:
-            self._refresh_server_tree()
+            self._refresh_server_tree(keep_view=False)
             self._build_online_index()
             shown = self._last_shown_count
             total = len(self.servers_data.get("servers", []))
@@ -1040,7 +1222,7 @@ class DDNetMonitor(QMainWindow):
 
     def _on_type_filter_changed(self, index):
         if self.servers_data:
-            self._refresh_server_tree()
+            self._refresh_server_tree(keep_view=False)
             self._build_online_index()
 
     # ========== key / 排序 ==========
@@ -1135,23 +1317,24 @@ class DDNetMonitor(QMainWindow):
         # 人数 / 容量 / 延迟默认降序；名称 / 地图默认升序
         self._sort_desc = self._sort_mode in ("players", "capacity", "latency")
         self._update_sort_btn()
-        self._refresh_server_tree()
+        self._refresh_server_tree(keep_view=False)
 
     def _toggle_sort_order(self):
         self._sort_desc = not self._sort_desc
         self._update_sort_btn()
-        self._refresh_server_tree()
+        self._refresh_server_tree(keep_view=False)
 
     def _update_sort_btn(self):
         self.sort_order_btn.setText("↓ 降序" if self._sort_desc else "↑ 升序")
 
     # ========== 服务器树 ==========
-    def _refresh_server_tree(self):
-        self._save_tree_state()
+    def _refresh_server_tree(self, keep_view=True):
+        self._save_tree_state(keep_view=keep_view)
         filtered = self._sorted_servers()
         self._last_shown_count = len(filtered)
 
         self.tree.setUpdatesEnabled(False)
+        self.tree.blockSignals(True)  # 防止 clear() 时触发一堆中间态刷新
         try:
             self.tree.clear()
             self._item_map.clear()
@@ -1160,11 +1343,12 @@ class DDNetMonitor(QMainWindow):
                 self._add_server_node(srv)
         finally:
             # 无论是否异常，必须恢复渲染，否则界面永久冻住
+            self.tree.blockSignals(False)
             self._restore_tree_state()
             self.tree.setUpdatesEnabled(True)
 
         self._tree_version += 1
-        self._pending_scan.start()  # ← 新增：建完树后重算可见区
+        self._pending_scan.start()  # ← 建完树后重算可见区
 
     def _add_server_node(self, srv):
         info = srv.get("info", srv)
@@ -1298,8 +1482,56 @@ class DDNetMonitor(QMainWindow):
         parent_item.addChild(p_item)
         self._item_map[player_key] = p_item
 
+    # ---------- 视口位置存取（无感刷新用） ----------
+    @staticmethod
+    def _capture_view(tree):
+        """记录：顶部可见项的 key、被裁掉的高度(px)、滚动条值"""
+        vb = tree.verticalScrollBar()
+        value = vb.value()
+        key, delta = None, 0
+        top = tree.itemAt(0, 0)
+        if top is not None:
+            k = top.data(0, Qt.UserRole)
+            if k:
+                rect = tree.visualItemRect(top)
+                if rect.isValid():
+                    key = k
+                    delta = max(0, -rect.top())
+        return key, delta, value
+
+    @staticmethod
+    def _find_item_by_key(tree, key):
+        def walk(it):
+            if it.data(0, Qt.UserRole) == key:
+                return it
+            for i in range(it.childCount()):
+                r = walk(it.child(i))
+                if r is not None:
+                    return r
+            return None
+
+        for i in range(tree.topLevelItemCount()):
+            r = walk(tree.topLevelItem(i))
+            if r is not None:
+                return r
+        return None
+
+    def _restore_view(self, tree, key, delta, value, item_map=None):
+        vb = tree.verticalScrollBar()
+        it = None
+        if key:
+            it = (item_map or {}).get(key)
+            if it is None and item_map is None:
+                it = self._find_item_by_key(tree, key)
+        if it is not None:
+            tree.scrollToItem(it, QTreeWidget.PositionAtTop)
+            if delta:
+                vb.setValue(min(vb.maximum(), vb.value() + delta))
+        else:
+            vb.setValue(min(value, vb.maximum()))
+
     # ========== 折叠状态 ==========
-    def _save_tree_state(self):
+    def _save_tree_state(self, keep_view=True):
         self._expanded_keys.clear()
 
         def walk(item):
@@ -1316,6 +1548,18 @@ class DDNetMonitor(QMainWindow):
         cur = self.tree.currentItem()
         self._selected_key = cur.data(0, Qt.UserRole) if cur else None
 
+        # 记录刷新前的视口位置；排序/筛选时清零 = 回到顶部
+        if keep_view:
+            (
+                self._view_top_key,
+                self._view_top_delta,
+                self._view_scroll_value,
+            ) = self._capture_view(self.tree)
+        else:
+            self._view_top_key = None
+            self._view_top_delta = 0
+            self._view_scroll_value = 0
+
     def _restore_tree_state(self):
         def expand(item):
             k = item.data(0, Qt.UserRole)
@@ -1327,12 +1571,24 @@ class DDNetMonitor(QMainWindow):
         for i in range(self.tree.topLevelItemCount()):
             expand(self.tree.topLevelItem(i))
 
-        if self._selected_key and self._selected_key in self._item_map:
-            it = self._item_map[self._selected_key]
-            self.tree.setCurrentItem(it)
-            self.tree.scrollToItem(it)
-
+        # 先定展开状态，再动滚动，行高才是最终值
         self._apply_expanded_state()
+
+        # 选中项保持高亮，但不要再用 scrollToItem 把它拽到视口
+        cur = self._item_map.get(self._selected_key) if self._selected_key else None
+        if cur is not None:
+            self.tree.setCurrentItem(cur)
+        else:
+            self._on_selection_changed()  # 选中项没了 → 详情清空
+
+        # 关键：把视口还原到刷新前的位置
+        self._restore_view(
+            self.tree,
+            getattr(self, "_view_top_key", None),
+            getattr(self, "_view_top_delta", 0),
+            getattr(self, "_view_scroll_value", 0),
+            item_map=self._item_map,
+        )
 
     def _apply_expanded_state(self):
         def apply(item):
@@ -1462,6 +1718,16 @@ class DDNetMonitor(QMainWindow):
             if pname:
                 act = menu.addAction(f"📋 复制玩家名: {pname}")
                 act.triggered.connect(lambda checked=False, n=pname: self._copy_text(n))
+
+                # 只有好友（已收藏玩家）才显示推送开关
+                if pname in self.fav_players:
+                    watching = pname in (self.settings.get("notify_players") or [])
+                    act = menu.addAction(
+                        "🔕 取消上线推送" if watching else "🔔 添加上线推送"
+                    )
+                    act.triggered.connect(
+                        lambda checked=False, n=pname: self._toggle_notify_player(n)
+                    )
 
         if menu.actions():
             menu.exec_(self.tree.viewport().mapToGlobal(pos))
@@ -1618,6 +1884,13 @@ class DDNetMonitor(QMainWindow):
         act.triggered.connect(lambda checked=False, n=pname: self._show_profile(n))
         act = menu.addAction("📋 复制玩家名")
         act.triggered.connect(lambda checked=False, n=pname: self._copy_text(n))
+
+        watching = pname in (self.settings.get("notify_players") or [])
+        act = menu.addAction("🔕 取消上线推送" if watching else "🔔 添加上线推送")
+        act.triggered.connect(
+            lambda checked=False, n=pname: self._toggle_notify_player(n)
+        )
+
         menu.addSeparator()
         act = menu.addAction("❌ 取消收藏")
         act.triggered.connect(lambda checked=False, n=pname: self._toggle_fav_player(n))
@@ -1797,7 +2070,7 @@ class DDNetMonitor(QMainWindow):
 
         for i in range(self.player_tree.topLevelItemCount()):
             save(self.player_tree.topLevelItem(i))
-
+        view = self._capture_view(self.player_tree)
         self.player_tree.setUpdatesEnabled(False)
         self.player_tree.clear()
         self._ptree_items.clear()  # 新增，必须加，否则持有已销毁的 item
@@ -1948,6 +2221,7 @@ class DDNetMonitor(QMainWindow):
 
         for i in range(self.player_tree.topLevelItemCount()):
             restore(self.player_tree.topLevelItem(i))
+        self._restore_view(self.player_tree, *view)
         self._enqueue_expanded_ptree_thumbs()
         self.player_tree.setUpdatesEnabled(True)
 
@@ -2124,7 +2398,7 @@ class DDNetMonitor(QMainWindow):
         self._visible_pending = []
         self._apply_visible_in(self.tree, 1)
         self._apply_visible_in(self.player_tree, 0)
-        
+
     def _apply_visible_in(self, tree, col):
         if not tree.isVisible():
             return
@@ -2159,7 +2433,6 @@ class DDNetMonitor(QMainWindow):
                     item.setIcon(col, icon)
             except RuntimeError:
                 pass
-
 
     def _tick_loading(self):
         """只推进视口内 loading 行的动画帧"""
