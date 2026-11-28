@@ -16,10 +16,16 @@ from PyQt5.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QSlider,
+    QLabel,
+    QSlider,
+    QComboBox,
 )
+from theme import DEFAULT_THEME, normalize_theme, theme_names
+
 
 DEFAULTS = {
     "player": "",
+    "theme": DEFAULT_THEME,  # 界面主题 id
     "refresh_sec": 10,
     "thumb_workers": 3,
     "thumb_gap": 0.30,
@@ -43,6 +49,7 @@ def load_settings(path):
         pass
     if isinstance(data.get("notify_players"), str):
         data["notify_players"] = _split_names(data["notify_players"])
+    data["theme"] = normalize_theme(data.get("theme"))
     return data
 
 
@@ -86,6 +93,15 @@ class SettingsDialog(QDialog):
         self.gap_spin.setDecimals(2)
         self.gap_spin.setSuffix(" 秒/请求")
         self.gap_spin.setValue(float(settings.get("thumb_gap", 0.30)))
+        self.theme_combo = QComboBox()
+        for tid, label in theme_names():
+            self.theme_combo.addItem(label, tid)
+        tidx = self.theme_combo.findData(
+            normalize_theme(settings.get("theme", DEFAULT_THEME))
+        )
+        if tidx >= 0:
+            self.theme_combo.setCurrentIndex(tidx)
+
 
         self.visible_check = QCheckBox("只在可见区域加载缩略图")
         self.visible_check.setChecked(bool(settings.get("visible_only", True)))
@@ -106,7 +122,7 @@ class SettingsDialog(QDialog):
             text = "尚未添加。到「⭐ 收藏玩家」里对好友右键 → 🔔 添加上线推送"
         self.notify_info = QLabel(text)
         self.notify_info.setWordWrap(True)
-        self.notify_info.setStyleSheet("color: #888;")
+        self.notify_info.setObjectName("hint")
 
         self.toast_spin = QSpinBox()
         self.toast_spin.setRange(0, 120)
@@ -135,6 +151,7 @@ class SettingsDialog(QDialog):
         self.scale_slider.valueChanged.connect(self._on_scale_changed)
 
         form = QFormLayout()
+        form.addRow("界面主题:", self.theme_combo)
         form.addRow("主玩家名称:", self.player_edit)
         form.addRow("服务器刷新间隔:", self.refresh_spin)
         form.addRow("缩略图并发数:", self.workers_spin)
@@ -171,6 +188,7 @@ class SettingsDialog(QDialog):
     def values(self):
         return {
             "player": self.player_edit.text().strip(),
+            "theme": self.theme_combo.currentData() or DEFAULT_THEME,
             "refresh_sec": self.refresh_spin.value(),
             "thumb_workers": self.workers_spin.value(),
             "thumb_gap": round(self.gap_spin.value(), 2),

@@ -36,6 +36,7 @@ from PyQt5.QtCore import QThread, pyqtSignal, QTimer, Qt, QUrl, QSize, QEvent
 
 from app_settings import load_settings, save_settings, SettingsDialog
 from notifier import ToastNotifier
+import theme
 
 from PyQt5.QtGui import (
     QColor,
@@ -378,6 +379,8 @@ class DDNetMonitor(QMainWindow):
         super().__init__()
         self.settings = settings or load_settings(SETTINGS_FILE)
         self.main_player = (self.settings.get("player") or "").strip()
+        # 主题尽早应用，避免首帧闪白
+        theme.apply_theme(QApplication.instance(), self.settings.get("theme"))
 
         # ---- 上线推送 ----
         self._notified_online = set()
@@ -398,6 +401,7 @@ class DDNetMonitor(QMainWindow):
             max_toasts=5,
             scale=int(self.settings.get("toast_scale", 100)),
         )
+        self.toast_ui.set_colors(theme.colors(self.settings.get("theme")))
 
         self.notifier = ToastNotifier(
             max_toasts=5,
@@ -419,7 +423,7 @@ class DDNetMonitor(QMainWindow):
         self.status_bar.addWidget(self.status_label)
 
         self.crawler_status_label = QLabel("")
-        self.crawler_status_label.setStyleSheet("color: #888;")
+        self.crawler_status_label.setObjectName("hint")
         self.status_bar.addPermanentWidget(self.crawler_status_label)
 
         # ---- 数据 / 状态 ----
@@ -476,6 +480,7 @@ class DDNetMonitor(QMainWindow):
 
         # ---- 工具栏 ----
         toolbar = QWidget()
+        toolbar.setObjectName("toolbar")
         tl = QHBoxLayout(toolbar)
         tl.setContentsMargins(6, 6, 6, 6)
 
@@ -533,10 +538,23 @@ class DDNetMonitor(QMainWindow):
 
         self.settings_btn = QPushButton("⚙ 设置")
         self.settings_btn.clicked.connect(self._open_settings)
+        self.settings_btn.setObjectName("accentBtn")
         tl.addWidget(self.settings_btn)
         self.test_notify_btn = QPushButton("🔔 测试")
         self.test_notify_btn.clicked.connect(self._test_notification)
         tl.addWidget(self.test_notify_btn)
+        tl.addWidget(QLabel("主题:"))
+        self.theme_combo = QComboBox()
+        for tid, label in theme.theme_names():
+            self.theme_combo.addItem(label, tid)
+        tidx = self.theme_combo.findData(
+            theme.normalize_theme(self.settings.get("theme"))
+        )
+        if tidx >= 0:
+            self.theme_combo.setCurrentIndex(tidx)
+        self.theme_combo.setToolTip("界面主题：切换后立即生效并保存")
+        self.theme_combo.currentIndexChanged.connect(self._on_theme_changed)
+        tl.addWidget(self.theme_combo)
 
         # ---- 三栏 ----
         main_splitter = QSplitter(Qt.Horizontal)
@@ -582,11 +600,13 @@ class DDNetMonitor(QMainWindow):
         pl.setContentsMargins(0, 0, 0, 0)
 
         title_row = QWidget()
+        title_row.setObjectName("titleRow")
         title_layout = QHBoxLayout(title_row)
         title_layout.setContentsMargins(4, 4, 4, 4)
 
         self.player_title = QLabel(f"👤 {self.main_player or '未设置玩家'} — 完整档案")
         self.player_title.setFont(QFont("Microsoft YaHei", 11, QFont.Bold))
+        self.player_title.setObjectName("panelTitle")
         title_layout.addWidget(self.player_title, 1)
 
         self.restore_btn = QPushButton(f"↩ 恢复 {self.main_player or '主玩家'}")
@@ -669,11 +689,12 @@ class DDNetMonitor(QMainWindow):
 
         # ---- 顶部中间：帧率 ----
         top_bar = QWidget()
+        top_bar.setObjectName("topBar")
         tbl = QHBoxLayout(top_bar)
         tbl.setContentsMargins(0, 2, 0, 0)
         tbl.addStretch(1)
         self.fps_label = QLabel("FPS: --")
-        self.fps_label.setStyleSheet("color: #888; font-size: 11px;")
+        self.fps_label.setObjectName("hint")
         tbl.addWidget(self.fps_label)
         tbl.addStretch(1)
         cl.addWidget(top_bar)
@@ -733,6 +754,28 @@ class DDNetMonitor(QMainWindow):
         self.crawler.queue_size.connect(self._on_crawler_queue)
         self.crawler.start()
 
+    def _apply_theme(self, tid, save=False):
+        tid = theme.apply_theme(QApplication.instance(), tid)
+        self.settings["theme"] = tid
+        if hasattr(self, "toast_ui"):
+            self.toast_ui.set_colors(theme.colors(tid))
+        if hasattr(self, "theme_combo"):
+            self.theme_combo.blockSignals(True)
+            idx = self.theme_combo.findData(tid)
+            if idx >= 0:
+                self.theme_combo.setCurrentIndex(idx)
+            self.theme_combo.blockSignals(False)
+        self._pending_scan.start()
+        if save:
+            save_settings(SETTINGS_FILE, self.settings)
+
+    def _on_theme_changed(self, index):
+        tid = self.theme_combo.itemData(index)
+        if not tid:
+            return
+        self._apply_theme(tid, save=True)
+        self.status_label.setText(f"主题已切换：{self.theme_combo.currentText()}")
+
     def _open_settings(self):
         old_scale = int(self.settings.get("toast_scale", 100))
         dlg = SettingsDialog(
@@ -749,6 +792,8 @@ class DDNetMonitor(QMainWindow):
         old_player = self.main_player
         self.settings = new
         self.main_player = new["player"]
+        # 设置窗里选的皮肤
+        self._apply_theme(new.get("theme", theme.DEFAULT_THEME))
 
         # 刷新间隔
         self._refresh_ms = int(new["refresh_sec"]) * 1000
@@ -2533,6 +2578,7 @@ if __name__ == "__main__":
     app = QApplication(sys.argv)
 
     settings = load_settings(SETTINGS_FILE)
+    theme.apply_theme(app, settings.get("theme"))  # 首次运行设置窗也带主题
     if not (settings.get("player") or "").strip():
         dlg = SettingsDialog(settings)
         if dlg.exec_() != QDialog.Accepted:

@@ -2,9 +2,17 @@
 from PyQt5.QtCore import Qt, QTimer, QPoint, QObject, pyqtSignal
 from PyQt5.QtWidgets import QWidget, QLabel, QVBoxLayout, QApplication
 
+DEFAULT_CARD = {
+    "bg": "#2b2b2b",
+    "border": "#444444",
+    "title": "#ffffff",
+    "msg": "#cccccc",
+    "accent": "#4c9aff",
+}
+
 
 class ToastCard(QWidget):
-    def __init__(self, title, message, seconds, scale=100, on_close=None):
+    def __init__(self, title, message, seconds, scale=100, on_close=None, colors=None):
         super().__init__(
             None,
             Qt.Tool
@@ -13,10 +21,10 @@ class ToastCard(QWidget):
             | Qt.WindowDoesNotAcceptFocus,
         )
         self.setAttribute(Qt.WA_ShowWithoutActivating, True)
+        self.setAttribute(Qt.WA_StyledBackground, True)
 
-        f = max(0.3, min(5.0, int(scale) / 100.0))  # 0.3 ~ 5.0 倍
+        f = max(0.3, min(5.0, int(scale) / 100.0))
 
-        # 宽度不超过屏幕的 90%，防止 500% 时跑到屏幕外
         try:
             max_w = int(QApplication.primaryScreen().availableGeometry().width() * 0.9)
         except Exception:
@@ -24,11 +32,23 @@ class ToastCard(QWidget):
         width = min(int(330 * f), max_w)
         self.setFixedWidth(width)
 
-        # 字号单独限制，避免 500% 时文字大得离谱
         fs = max(0.3, min(3.0, width / 330.0))
 
+        cols = dict(DEFAULT_CARD)
+        if colors:
+            cols.update(
+                bg=colors.get("panel2") or colors.get("panel") or cols["bg"],
+                border=colors.get("border") or cols["border"],
+                title=colors.get("text") or cols["title"],
+                msg=colors.get("subtext") or cols["msg"],
+                accent=colors.get("accent") or cols["accent"],
+            )
+
         self.setStyleSheet(
-            "background:#2b2b2b; border:1px solid #444; border-radius:6px;"
+            f"background:{cols['bg']};"
+            f" border:1px solid {cols['border']};"
+            f" border-left:4px solid {cols['accent']};"
+            " border-radius:8px;"
         )
 
         lay = QVBoxLayout(self)
@@ -39,11 +59,15 @@ class ToastCard(QWidget):
         t = QLabel(title)
         t.setWordWrap(True)
         t.setStyleSheet(
-            f"color:#ffffff; font-weight:bold; font-size:{max(8, int(12 * fs))}px;"
+            f"color:{cols['title']}; background:transparent;"
+            f" font-weight:bold; font-size:{max(8, int(12 * fs))}px;"
         )
         m = QLabel(message)
         m.setWordWrap(True)
-        m.setStyleSheet(f"color:#cccccc; font-size:{max(7, int(11 * fs))}px;")
+        m.setStyleSheet(
+            f"color:{cols['msg']}; background:transparent;"
+            f" font-size:{max(7, int(11 * fs))}px;"
+        )
         lay.addWidget(t)
         lay.addWidget(m)
 
@@ -70,9 +94,14 @@ class ToastManager(QObject):
         super().__init__(parent)
         self.max_toasts = max(1, int(max_toasts))
         self.scale = 100
+        self.colors = {}
         self.cards = []
         self.set_scale(scale)
         self._request.connect(self._on_request)
+
+    def set_colors(self, colors=None):
+        """跟随主题：传 theme.colors(tid) 即可"""
+        self.colors = dict(colors or {})
 
     def set_scale(self, pct):
         try:
@@ -93,8 +122,10 @@ class ToastManager(QObject):
 
     def _on_request(self, title, message, seconds):
         if self.scale <= 0:
-            return  # 0% = 关闭应用内弹窗
-        card = ToastCard(title, message, seconds, self.scale, self._remove)
+            return
+        card = ToastCard(
+            title, message, seconds, self.scale, self._remove, colors=self.colors
+        )
         self.cards.append(card)
         while len(self.cards) > self.max_toasts:
             old = self.cards.pop(0)

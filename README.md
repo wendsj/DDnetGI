@@ -29,9 +29,9 @@ __要求__
 
 
 2、打包生成exe
-* `pyinstaller -F -w -i "res\icon_1.ico" -n DDnetGI "main.py";mv dist\DDnetGI.exe .`
+* `pyinstaller -F -w -i "res\icon_1.ico" -n DDnetGI "main.py";Move-Item -Path "dist\DDnetGI.exe" -Destination "." -Force`
 or
-* `pyinstaller -F -w -n DDnetGI "main.py";mv dist\DDnetGI.exe .`
+* `pyinstaller -F -w -n DDnetGI "main.py";Move-Item -Path "dist\DDnetGI.exe" -Destination "." -Force`
 
 
 3、删除多余部分 **(可选)**
@@ -48,12 +48,13 @@ or
 ### 更新
 
 `26.11.23`
-* 添加好友推送，在后台某些客户端可联动显示
+* 添加好友在线消息推送，在后台时某些客户端可联动显示
 
 `26.11.24`
 * 改为刷新后保持刷新前位置
 
-
+`26.11.28`
+* 重构ui，添加主题功能，可选多种预设主题
 
 
 
