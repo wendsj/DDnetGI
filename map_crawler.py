@@ -68,13 +68,23 @@ class MapCrawler(QThread):
         self._thumb_state = {}  # name -> "queued:<prio>" / "done"
         self._last_emit = 0.0
 
+        self._paused = threading.Event()
+        self._paused.set()          # set = 允许爬取
+        self._items = {}            # (task, name) -> {"prio","seq"}
+        self._done = []             # 最近完成 [(task, name, ts)]
+
+
+
     # ---------- 主线程调用 ----------
     def _put(self, prio, task, name):
         with self._lock:
             self._seq += 1
             seq = self._seq
+            if task != "__stop__" and name is not None:
+                self._items[(task, name)] = {"prio": prio, "seq": seq}
         self._queue.put((prio, seq, task, name))
         self._emit_queue_size()
+
 
     def enqueue_meta(self, map_name, priority=PRIO_NEAR):
         with self._lock:
@@ -111,6 +121,27 @@ class MapCrawler(QThread):
         for _ in range(self.workers):
             self._put(PRIO_VISIBLE - 1, "__stop__", None)
 
+    def snapshot(self):
+        with self._lock:
+            rows = sorted(self._items.items(), key=lambda kv: kv[1]["seq"])
+            return [(v["prio"], k[0], k[1]) for k, v in rows]
+
+    def snapshot_done(self):
+        with self._lock:
+            return list(self._done)
+
+    def pause(self):
+        self._paused.clear()
+
+    def resume(self):
+        self._paused.set()
+
+    def is_paused(self):
+        return not self._paused.is_set()
+
+
+
+
     def pending_count(self):
         return self._queue.qsize()
 
@@ -141,6 +172,9 @@ class MapCrawler(QThread):
 
     def _worker(self):
         while not self._stop:
+            if not self._paused.is_set():
+                time.sleep(0.1)
+                continue
             try:
                 prio, _seq, task, name = self._queue.get(timeout=0.3)
             except queue.Empty:
@@ -157,6 +191,7 @@ class MapCrawler(QThread):
             finally:
                 self._emit_queue_size()
 
+
     def _claim(self, kind, name, prio):
         """这条队列项是否仍是最新优先级？被插队升级过的旧项直接丢弃。"""
         state = self._meta_state if kind == "meta" else self._thumb_state
@@ -164,7 +199,12 @@ class MapCrawler(QThread):
             if state.get(name) != f"queued:{prio}":
                 return False
             state[name] = "done"
+            self._items.pop((kind, name), None)
+            self._done.append((kind, name, time.time()))
+            if len(self._done) > 500:
+                del self._done[:-500]
         return True
+
 
     def _do_meta(self, name):
         url = f"https://ddnet.org/maps/?json={quote(name, safe='')}"

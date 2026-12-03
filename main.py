@@ -2,6 +2,7 @@
 import sys
 import os
 import json
+import re
 import socket
 import time
 import requests
@@ -27,12 +28,14 @@ from PyQt5.QtWidgets import (
     QMenu,
     QTabWidget,
     QDialog,
+    QInputDialog,
     QSystemTrayIcon,
 )
 
 
 import shutil
-from PyQt5.QtCore import QThread, pyqtSignal, QTimer, Qt, QUrl, QSize, QEvent
+from PyQt5.QtCore import QThread, pyqtSignal, QTimer, Qt, QUrl, QSize, QEvent, QPoint
+
 
 from app_settings import load_settings, save_settings, SettingsDialog
 from notifier import ToastNotifier
@@ -41,12 +44,16 @@ import theme
 from PyQt5.QtGui import (
     QColor,
     QFont,
+    QFontDatabase,
+    QFontMetrics,
     QDesktopServices,
     QPixmap,
     QIcon,
     QMovie,
     QPainter,
-    QFontMetrics,
+    QPalette,
+    QTextCursor,
+    QTextCharFormat,
 )
 
 from thumb_loader import thumb_path, unescape_map_name
@@ -54,6 +61,12 @@ from thumb_loader import thumb_path, unescape_map_name
 from ui_delegates import TwoLineDelegate  # 新增
 
 from toast_ui import ToastManager
+
+import skin_loader
+import tee_render
+
+from skin_dialog import SkinBrowserDialog
+from crawl_monitor import CrawlMonitorDialog
 
 
 from map_meta import (
@@ -83,39 +96,50 @@ TYPE_NAMES_ZH = {
     "Brutal": "高阶",
     "Insane": "疯狂",
     "Dummy": "分身",
-    "DDmaX": "DDmaX 经典",
-    "Oldschool": "旧的",
+    "DDmaX.Easy": "古典-简单",
+    "DDmaX.Next": "古典-中阶",
+    "DDmaX.Pro": "古典-高阶",
+    "DDmaX.Nut": "古典-疯狂",
+    "Oldschool": "传统",
     "Solo": "单人",
     "Race": "竞速",
     "Fun": "娱乐",
+    "Event": "活动",
 }
 
 
 TYPE_DESCRIPTIONS = {
-    "Novice": "The simplest maps for beginners.",
-    "Moderate": "Moderate maps for intermediate players.",
+    "Novice": "The simplest maps, suitable for new players.",
+    "Moderate": "Medium-difficulty maps for players with some experience.",
     "Brutal": "Challenging maps for advanced players.",
-    "Insane": "Very difficult maps for experts.",
-    "Dummy": "A dummy (second tee) becomes deep-frozen; move it to the finish.",
-    "DDmaX": "Maps that existed on DDracemaX (2009–2014).",
-    "Oldschool": "Old non-DDmaX maps that existed before DDNet.",
-    "Solo": "Play alone. No dummies or interference with other users.",
-    "Race": "Race mode, hook/unhookable tiles, grenade launcher movement.",
-    "Fun": "Maps to have fun (no points).",
+    "Insane": "Extremely difficult maps for expert players.",
+    "Dummy": "Your dummy (second tee) is deep-frozen; the goal is to bring it to the finish.",
+    "DDmaX.Easy": "Entry-level DDmaX maps; relatively simple old maps for players new to DDmaX.",
+    "DDmaX.Next": "Lower-intermediate DDmaX maps; the name follows the original DDracemaX mod. Difficulty between Easy and Pro.",
+    "DDmaX.Pro": "Advanced DDmaX maps; drag techniques and skill requirements are notably higher, aimed at experienced veteran players.",
+    "DDmaX.Nut": 'The hardest DDmaX tier; "Nut" comes from "nuts". These maps are usually extremely hard and many must be completed solo.',
+    "Oldschool": "Maps that existed before DDNet but are not DDmaX; nostalgic for veteran players.",
+    "Solo": "Single-player maps; no interaction with other players except chat.",
+    "Race": "Race maps made of hookable and unhookable tiles, focused on grenade launcher movement.",
+    "Fun": "For-fun maps (no points).",
 }
 
 
 TYPE_DESCRIPTIONS_ZH = {
-    "Novice": "最简单的地图，适合刚入门的玩家。",
-    "Moderate": "中等难度，适合有一定基础的玩家。",
-    "Brutal": "高难度地图，面向进阶玩家。",
-    "Insane": "极高难度地图，面向顶尖玩家。",
-    "Dummy": "需要操控分身（第二只 Tee）并把它带到终点。",
-    "DDmaX": "2009–2014 年 DDracemaX 服务器上的经典地图。",
-    "Oldschool": "DDNet 出现之前的旧地图。",
-    "Solo": "单人地图，没有分身，也不会被其他玩家干扰。",
-    "Race": "竞速模式，依赖钩子/解钩和手雷移动。",
-    "Fun": "娱乐地图，不计分数。",
+    "Novice": "适合新手玩家游玩的最简单地图。",
+    "Moderate": "适合有一定水平玩家游玩的中等难度地图。",
+    "Brutal": "适合进阶玩家游玩的具有挑战性地图。",
+    "Insane": "适合专家级玩家游玩的极难地图。",
+    "Dummy": "玩家分身会进入深度冻结状态，地图目标是将分身带到终点。",
+    "DDmaX.Easy": "DDmaX 系列中的入门级难度。收录的老图相对简单，适合刚接触 DDmaX 玩法的玩家。",
+    "DDmaX.Next": "DDmaX 系列中的初级进阶难度，名称沿用 DDracemaX 模组当年的叫法。难度介于 Easy 与 Pro 之间。",
+    "DDmaX.Pro": "DDmaX 系列中的高级难度。地图的拖动操作和技巧要求明显提高，面向有扎实基础的老玩家。",
+    "DDmaX.Nut": "DDmaX 系列中的最高难度，“Nut”取自“nuts”，意为疯狂、变态。"
+    "该等级的图通常极其困难，且不少必须单人完成，无法组队通关。",
+    "Oldschool": "在 DDNet 之前便存在但非 DDmaX 类地图，为老玩家带来怀旧情怀。",
+    "Solo": "单人游玩的地图，除聊天外不能与其他玩家进行交互。",
+    "Race": "竞速模式地图，基本由可钩墙体和禁钩墙体组成并以操作榴弹枪为主。",
+    "Fun": "娱乐性质的地图（没有分数）。",
 }
 
 
@@ -373,6 +397,46 @@ class PingWorker(QThread):
         return addr, DDNET_DEFAULT_PORT
 
 
+# ---------- 服务器徽章 / 未用字段 ----------
+COMMUNITY_SHORT = {
+    "ddnet": "DDNet",
+    "kog": "KoG",
+    "teefusion": "TF",
+    "axiom": "Axiom",
+    "ntcn": "NTCN",
+    "unique": "Unique",
+    "blockworlds": "BW",
+    "nobyfng": "FNG",
+}
+
+
+def _region_flag(loc):
+    if not loc or ":" not in str(loc):
+        return ""
+    code = str(loc).split(":")[-1].strip().lower()
+    if len(code) != 2 or not code.isalpha():
+        return ""
+    return "".join(chr(0x1F1E6 + ord(c) - ord("a")) for c in code)
+
+
+def server_badges(srv):
+    info = srv.get("info", srv) or {}
+    parts = []
+    flag = _region_flag(srv.get("location"))
+    if flag:
+        parts.append(flag)
+    comm = (srv.get("community") or "").strip()
+    if comm:
+        parts.append(f"[{COMMUNITY_SHORT.get(comm, comm)}]")
+    if info.get("passworded"):
+        parts.append("🔒")
+    if any("tw-0.7" in str(a) for a in (srv.get("addresses") or [])):
+        parts.append("0.7")
+    if "tutorial" in (info.get("flags") or []):
+        parts.append("🎓")
+    return " ".join(parts)
+
+
 # ---------- 主窗口 ----------
 class DDNetMonitor(QMainWindow):
     def __init__(self, settings=None):
@@ -394,8 +458,24 @@ class DDNetMonitor(QMainWindow):
             pm.fill(QColor("#2ecc71"))
             icon = QIcon(pm)
         self.tray.setIcon(icon)
-        self.tray.setToolTip("DDnetGI")
+        self.tray.setToolTip("DDnetGI（右键菜单）")
         self.tray.show()
+
+        # ---- 托盘右键菜单 ----
+        tray_menu = QMenu(self)
+        act = tray_menu.addAction("显示主窗口")
+        act.triggered.connect(self._show_main_window)
+        act = tray_menu.addAction("设置")
+        act.triggered.connect(self._open_settings_from_tray)
+        act = tray_menu.addAction("测试通知")
+        act.triggered.connect(self._test_notification)
+        tray_menu.addSeparator()
+        act = tray_menu.addAction("退出")
+        act.triggered.connect(self._quit_app)
+
+        self.tray_menu = tray_menu
+        self.tray.setContextMenu(tray_menu)
+        self.tray.activated.connect(self._on_tray_activated)
 
         self.toast_ui = ToastManager(
             max_toasts=5,
@@ -406,15 +486,19 @@ class DDNetMonitor(QMainWindow):
         self.notifier = ToastNotifier(
             max_toasts=5,
             tray=self.tray,
-            log_path=os.path.join(os.path.dirname(SETTINGS_FILE), "notify.log"),
+            log_path=None,  # 关闭 notify.log 生成
             ui_func=self.toast_ui.show,
             show_in_app=True,
         )
         self.notifier.log("app started")
 
         self.setWindowTitle("DDnetGI")
-        self.resize(1980, 950)
+        _ico = os.path.join(RES_DIR, "icon_1.ico")
+        if os.path.exists(_ico):
+            self.setWindowIcon(QIcon(_ico))
+        self.resize(2000, 1000)
         self._frame_count = 0
+        self._settings_dlg = None
         QApplication.instance().installEventFilter(self)
 
         self.status_bar = QStatusBar()
@@ -422,8 +506,14 @@ class DDNetMonitor(QMainWindow):
         self.status_label = QLabel("准备就绪")
         self.status_bar.addWidget(self.status_label)
 
+        self.total_players_label = QLabel("👥 0 台 / 在线 0 人")
+        self.total_players_label.setObjectName("hint")
+        self.status_bar.addPermanentWidget(self.total_players_label)
+
         self.crawler_status_label = QLabel("")
         self.crawler_status_label.setObjectName("hint")
+        self.crawler_status_label.setCursor(Qt.PointingHandCursor)
+        self.crawler_status_label.setToolTip("点击查看爬取队列 / 已爬取记录")
         self.status_bar.addPermanentWidget(self.crawler_status_label)
 
         # ---- 数据 / 状态 ----
@@ -513,6 +603,14 @@ class DDNetMonitor(QMainWindow):
         self.type_filter_combo.setMinimumWidth(170)
         self.type_filter_combo.currentIndexChanged.connect(self._on_type_filter_changed)
         tl.addWidget(self.type_filter_combo)
+        tl.addWidget(QLabel("社区:"))
+        self.community_combo = QComboBox()
+        self.community_combo.addItem("全部社区", "")
+        self.community_combo.setMinimumWidth(120)
+        self.community_combo.currentIndexChanged.connect(
+            self._on_community_filter_changed
+        )
+        tl.addWidget(self.community_combo)
 
         tl.addWidget(QLabel("排序:"))
         self.sort_combo = QComboBox()
@@ -532,29 +630,16 @@ class DDNetMonitor(QMainWindow):
         self.sort_order_btn.clicked.connect(self._toggle_sort_order)
         tl.addWidget(self.sort_order_btn)
 
-        self.ping_btn = QPushButton("测延迟")
-        self.ping_btn.clicked.connect(self._start_ping)
-        tl.addWidget(self.ping_btn)
+        self.skin_btn = QPushButton("🎨 皮肤")
+        self.skin_btn.clicked.connect(lambda: self._open_skin_browser())
+        tl.addWidget(self.skin_btn)
 
+        tl.addStretch(1)
         self.settings_btn = QPushButton("⚙ 设置")
         self.settings_btn.clicked.connect(self._open_settings)
         self.settings_btn.setObjectName("accentBtn")
+        self.settings_btn.setToolTip("所有设置与测试功能都在这里")
         tl.addWidget(self.settings_btn)
-        self.test_notify_btn = QPushButton("🔔 测试")
-        self.test_notify_btn.clicked.connect(self._test_notification)
-        tl.addWidget(self.test_notify_btn)
-        tl.addWidget(QLabel("主题:"))
-        self.theme_combo = QComboBox()
-        for tid, label in theme.theme_names():
-            self.theme_combo.addItem(label, tid)
-        tidx = self.theme_combo.findData(
-            theme.normalize_theme(self.settings.get("theme"))
-        )
-        if tidx >= 0:
-            self.theme_combo.setCurrentIndex(tidx)
-        self.theme_combo.setToolTip("界面主题：切换后立即生效并保存")
-        self.theme_combo.currentIndexChanged.connect(self._on_theme_changed)
-        tl.addWidget(self.theme_combo)
 
         # ---- 三栏 ----
         main_splitter = QSplitter(Qt.Horizontal)
@@ -619,19 +704,19 @@ class DDNetMonitor(QMainWindow):
         self.right_tabs = QTabWidget()
         self.right_tabs.currentChanged.connect(self._on_right_tab_changed)
 
-        # ---- 档案树 ----
+        # ---- 档案树（带搜索 / 排序工具条）----
         self.player_tree = QTreeWidget()  # ① 创建（不能删）
         self.player_tree.setHeaderLabels(
             ["名称 / 类别", "排名", "分数 / 最大总分", "已完成地图"]
         )
-        self.player_tree.setColumnWidth(0, 260)  # 原 180
+        self.player_tree.setColumnWidth(0, 260)
         self.player_tree.setColumnWidth(1, 110)
         self.player_tree.setColumnWidth(2, 150)
         self.player_tree.setColumnWidth(3, 130)
         self.player_tree.setFont(QFont("Consolas", 9))
-        self.player_tree.setIconSize(QSize(72, 48))  # 新增
-        self.player_tree.setUniformRowHeights(True)  # 新增
-        self.player_tree.setWordWrap(True)  # 新增
+        self.player_tree.setIconSize(QSize(72, 48))
+        self.player_tree.setUniformRowHeights(True)
+        self.player_tree.setWordWrap(True)
         self.player_tree.setItemDelegate(
             TwoLineDelegate(
                 self.player_tree,
@@ -640,13 +725,60 @@ class DDNetMonitor(QMainWindow):
                 elide_modes={0: Qt.ElideLeft},
             )
         )
-
-        self.player_tree.itemExpanded.connect(self._on_player_tree_expanded)  # 新增
+        self.player_tree.itemExpanded.connect(self._on_player_tree_expanded)
         self.player_tree.setContextMenuPolicy(Qt.CustomContextMenu)
         self.player_tree.customContextMenuRequested.connect(
             self._on_player_tree_context_menu
         )
-        self.right_tabs.addTab(self.player_tree, "📊 档案")
+
+        ptree_bar = QWidget()
+        pbl = QHBoxLayout(ptree_bar)
+        pbl.setContentsMargins(4, 2, 4, 2)
+        pbl.setSpacing(6)
+
+        pbl.addWidget(QLabel("搜索:"))
+        self.ptree_search = QLineEdit()
+        self.ptree_search.setPlaceholderText("地图 / 类别 / 数值")
+        self.ptree_search.setClearButtonEnabled(True)
+        self.ptree_search.setMinimumWidth(150)
+        self.ptree_search.textChanged.connect(self._ptree_search_reset)
+        self.ptree_search.returnPressed.connect(self._ptree_search_next)
+        pbl.addWidget(self.ptree_search)
+
+        ptree_search_btn = QPushButton("搜索")
+        ptree_search_btn.clicked.connect(self._ptree_search_next)
+        pbl.addWidget(ptree_search_btn)
+
+        ptree_next_btn = QPushButton("下一个 ▶")
+        ptree_next_btn.clicked.connect(self._ptree_search_next)
+        pbl.addWidget(ptree_next_btn)
+
+        pbl.addStretch(1)
+        pbl.addWidget(QLabel("排序:"))
+        self.ptree_sort_combo = QComboBox()
+        for _label, _key in (
+            ("默认顺序", "default"),
+            ("按排名", "rank"),
+            ("按分数", "points"),
+            ("按名称", "name"),
+            ("按完成次数", "finishes"),
+        ):
+            self.ptree_sort_combo.addItem(_label, _key)
+        self.ptree_sort_combo.currentIndexChanged.connect(self._on_ptree_sort_changed)
+        pbl.addWidget(self.ptree_sort_combo)
+
+        ptree_page = QWidget()
+        pvl = QVBoxLayout(ptree_page)
+        pvl.setContentsMargins(0, 0, 0, 0)
+        pvl.setSpacing(0)
+        pvl.addWidget(ptree_bar)
+        pvl.addWidget(self.player_tree, 1)
+
+        self._ptree_search_hits = []
+        self._ptree_search_idx = -1
+        self._ptree_search_keyword = ""
+
+        self.right_tabs.addTab(ptree_page, "📊 档案")
 
         # Tab 1：收藏玩家
         self.fav_players_tree = QTreeWidget()
@@ -709,6 +841,7 @@ class DDNetMonitor(QMainWindow):
         load_map_meta_cache()
         self._thumb_cache = {}  # map_name -> QPixmap
         self._thumb_icons = {}  # map_name -> QIcon（复用，避免每次 new）
+        self._skin_icons = {}  # (name, body, feet) -> QIcon，皮肤缩略图缓存
         self._ptree_items = {}  # map_name -> [档案树里的 QTreeWidgetItem]
         self._fetching = False  # 防止 10 秒定时器把请求堆叠
         self._player_sig = None  # 档案数据指纹，没变就不重建树
@@ -731,6 +864,7 @@ class DDNetMonitor(QMainWindow):
         self._fps_timer.timeout.connect(self._update_fps)
         self._fps_timer.start()
 
+        self._apply_ui_settings()
         self.start_fetch()
 
     # ========== 标题 / tab ==========
@@ -759,15 +893,51 @@ class DDNetMonitor(QMainWindow):
         self.settings["theme"] = tid
         if hasattr(self, "toast_ui"):
             self.toast_ui.set_colors(theme.colors(tid))
-        if hasattr(self, "theme_combo"):
-            self.theme_combo.blockSignals(True)
-            idx = self.theme_combo.findData(tid)
-            if idx >= 0:
-                self.theme_combo.setCurrentIndex(idx)
-            self.theme_combo.blockSignals(False)
+        self._apply_custom_theme()
         self._pending_scan.start()
         if save:
             save_settings(SETTINGS_FILE, self.settings)
+
+    def _apply_custom_theme(self):
+        """在主题 QSS 之后追加自定义配色（可重复调用，不会叠加）"""
+        app = QApplication.instance()
+        base = (app.styleSheet() or "").split("/*__CUSTOM_THEME__*/")[0]
+        ct = self.settings.get("custom_theme") or {}
+        if not ct.get("enabled"):
+            app.setStyleSheet(base)
+            return
+        bg = ct.get("bg") or "#1e1e1e"
+        panel = ct.get("panel") or "#252526"
+        text = ct.get("text") or "#d4d4d4"
+        accent = ct.get("accent") or "#0a84ff"
+        extra = f"""
+QMainWindow, QDialog {{ background-color: {bg}; color: {text}; }}
+QWidget#toolbar, QWidget#topBar, QWidget#titleRow {{ background-color: {bg}; }}
+QLabel {{ color: {text}; }}
+QTreeWidget, QListWidget, QTextEdit, QPlainTextEdit {{
+    background-color: {panel}; color: {text};
+    selection-background-color: {accent}; selection-color: #ffffff;
+}}
+QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox, QFontComboBox {{
+    background-color: {panel}; color: {text};
+    border: 1px solid {accent}; border-radius: 3px; padding: 2px 4px;
+}}
+QPushButton {{
+    background-color: {panel}; color: {text};
+    border: 1px solid {accent}; border-radius: 3px; padding: 3px 8px;
+}}
+QPushButton:hover {{ background-color: {accent}; color: #ffffff; }}
+QHeaderView::section {{
+    background-color: {panel}; color: {text}; border-color: {accent};
+}}
+QTabWidget::pane {{ border: 1px solid {accent}; }}
+QTabBar::tab {{ background: {panel}; color: {text}; padding: 4px 10px; }}
+QTabBar::tab:selected {{ background: {accent}; color: #ffffff; }}
+QStatusBar {{ background-color: {panel}; color: {text}; }}
+QMenu {{ background-color: {panel}; color: {text}; }}
+QMenu::item:selected {{ background-color: {accent}; color: #ffffff; }}
+"""
+        app.setStyleSheet(base + "\n/*__CUSTOM_THEME__*/" + extra)
 
     def _on_theme_changed(self, index):
         tid = self.theme_combo.itemData(index)
@@ -776,30 +946,146 @@ class DDNetMonitor(QMainWindow):
         self._apply_theme(tid, save=True)
         self.status_label.setText(f"主题已切换：{self.theme_combo.currentText()}")
 
+    def _skin_dir(self):
+        return skin_loader.resolve_skin_dir(self.settings.get("skin_dir"))
+
+    def _set_skin_dir(self, path):
+        self.settings["skin_dir"] = path
+        save_settings(SETTINGS_FILE, self.settings)
+        self.status_label.setText(f"皮肤目录：{path}")
+
+    def _open_skin_browser(self, name="", body=None, feet=None):
+        dlg = SkinBrowserDialog(
+            self.settings,
+            self,
+            initial_name=name or "",
+            body_color=body,
+            feet_color=feet,
+            on_dir_changed=self._set_skin_dir,
+            icon_size=int(self.settings.get("skin_grid_size", 64)),
+        )
+        dlg.exec_()
+
+    def _apply_ui_settings(self):
+        """统一应用：缩放、字体（含自定义字体文件）、字号样式、缩略图尺寸"""
+        s = self.settings
+        scale = max(50, min(200, int(s.get("ui_scale", 100)))) / 100.0
+        self._ui_scale_factor = scale
+
+        fam = s.get("font_family") or "Consolas"
+        fp = (s.get("font_path") or "").strip()
+        if fp and os.path.isfile(fp):
+            fid = QFontDatabase.addApplicationFont(fp)
+            if fid >= 0:
+                fams = QFontDatabase.applicationFontFamilies(fid)
+                if fams:
+                    fam = fams[0]
+
+        size = max(6, int(s.get("font_size", 10)))
+        style = s.get("font_style") or "常规"
+        bold = "加粗" in style
+        italic = "斜体" in style
+        fsize = max(7, int(round(size * scale)))
+
+        base = QFont(fam, fsize)
+        base.setBold(bold)
+        base.setItalic(italic)
+        QApplication.instance().setFont(base)
+
+        tree_font = QFont(fam, max(6, fsize - 1))
+        tree_font.setBold(bold)
+        tree_font.setItalic(italic)
+        for tv in (
+            self.tree,
+            self.player_tree,
+            self.fav_players_tree,
+            self.fav_maps_tree,
+        ):
+            tv.setFont(tree_font)
+
+        self.detail.setFont(QFont(fam, fsize))
+        self.player_title.setFont(QFont(fam, fsize + 1, QFont.Bold))
+
+        map_h = max(24, int(round(int(s.get("thumb_size", 60)) * scale)))
+        map_w = int(round(map_h * 4 / 3))
+        self.tree.setIconSize(QSize(map_w, map_h))
+
+        skin_h = max(20, int(round(int(s.get("skin_thumb_size", 48)) * scale)))
+        skin_w = int(round(skin_h * 3 / 2))
+        self.player_tree.setIconSize(QSize(skin_w, skin_h))
+
+        self.tree.setItemDelegate(
+            TwoLineDelegate(
+                self.tree,
+                max_lines=2,
+                min_height=max(36, map_h),
+                elide_modes={1: Qt.ElideLeft},
+            )
+        )
+        self.player_tree.setItemDelegate(
+            TwoLineDelegate(
+                self.player_tree,
+                max_lines=2,
+                min_height=max(28, skin_h),
+                elide_modes={0: Qt.ElideLeft},
+            )
+        )
+
+        # 兜底：主题 QSS 若写了 font-family，用这里强制覆盖全部文本字体
+        app = QApplication.instance()
+        qss = (app.styleSheet() or "").split("/*__FONT_OVERRIDE__*/")[0]
+        app.setStyleSheet(
+            qss + f"\n/*__FONT_OVERRIDE__*/ * {{ font-family: '{fam}'; }}"
+        )
+
+        self._skin_icons.clear()
+        self._pending_scan.start()
+        self._apply_custom_theme()
+
     def _open_settings(self):
+        # 已经开着一个设置窗 → 只激活，不再新建
+        if getattr(self, "_settings_dlg", None) is not None:
+            try:
+                self._settings_dlg.raise_()
+                self._settings_dlg.activateWindow()
+                return
+            except RuntimeError:
+                self._settings_dlg = None
+
         old_scale = int(self.settings.get("toast_scale", 100))
         dlg = SettingsDialog(
-            self.settings, self, preview_func=self._preview_toast_scale
+            self.settings,
+            self,
+            preview_func=self._preview_toast_scale,
+            on_test_notify=self._test_notification,
+            on_test_ping=self._start_ping,
         )
-        if dlg.exec_() != QDialog.Accepted:
+        self._settings_dlg = dlg
+        try:
+            accepted = dlg.exec_() == QDialog.Accepted
+        finally:
+            self._settings_dlg = None
+
+        if not accepted:
             # 取消：恢复原来的大小并关掉预览
             self.toast_ui.set_scale(old_scale)
             self._close_preview_card()
             return
-        new = dlg.values()
+
+
+        new = {**self.settings, **dlg.values()}
         save_settings(SETTINGS_FILE, new)
 
         old_player = self.main_player
         self.settings = new
         self.main_player = new["player"]
-        # 设置窗里选的皮肤
-        self._apply_theme(new.get("theme", theme.DEFAULT_THEME))
 
-        # 刷新间隔
+        self._apply_theme(new.get("theme") or theme.DEFAULT_THEME)
+        self._apply_ui_settings()
+
         self._refresh_ms = int(new["refresh_sec"]) * 1000
         self.timer.setInterval(self._refresh_ms)
 
-        # 重启爬虫（并发/间隔可能变了）
         try:
             self.crawler.stop()
             self.crawler.wait(3000)
@@ -807,21 +1093,17 @@ class DDNetMonitor(QMainWindow):
             pass
         self._create_crawler()
 
-        # 玩家变了 → 重新加载档案
         if self.main_player and self.main_player != old_player:
             self.current_player = self.main_player
             self._switch_player(self.main_player)
         else:
             self._update_title()
 
-        # 监听名单可能变了，清掉旧标记，下次刷新按新名单判断
         self._notified_online.clear()
         self.status_label.setText("设置已保存")
-        # 通知大小可能变了
         self.toast_ui.set_scale(new.get("toast_scale", 100))
         self._close_preview_card()
 
-        # 立即发一条测试通知，方便确认通道是否可用
         self.notifier.show(
             "DDnetGI 设置已保存",
             "看到这条说明上线推送可用",
@@ -872,6 +1154,24 @@ class DDNetMonitor(QMainWindow):
     def eventFilter(self, obj, event):
         if event.type() == QEvent.Paint:
             self._frame_count += 1
+        elif (
+            event.type() == QEvent.MouseButtonRelease
+            and event.button() == Qt.LeftButton
+            and hasattr(self, "detail")
+            and obj is self.detail.viewport()
+        ):
+            try:
+                self._copy_from_detail_at(event.pos())
+            except Exception:
+                pass
+        elif (
+            event.type() == QEvent.MouseButtonRelease
+            and event.button() == Qt.LeftButton
+            and hasattr(self, "crawler_status_label")
+            and obj is self.crawler_status_label
+        ):
+            self._open_crawl_monitor()
+            return True
         return super().eventFilter(obj, event)
 
     def _update_fps(self):
@@ -914,7 +1214,9 @@ class DDNetMonitor(QMainWindow):
 
         self.servers_data = servers
         self._update_type_filter_options()
+        self._update_community_filter_options()
         self._refresh_server_tree()
+
         self._build_online_index()
         self._check_online_notifications()
 
@@ -1270,6 +1572,44 @@ class DDNetMonitor(QMainWindow):
             self._refresh_server_tree(keep_view=False)
             self._build_online_index()
 
+    # ========== 社区过滤 ==========
+    COMMUNITY_LABELS = {
+        "ddnet": "DDNet",
+        "kog": "KoG",
+        "teefusion": "TF",
+        "axiom": "Axiom",
+        "ntcn": "NTCN",
+        "unique": "Unique",
+        "blockworlds": "BW",
+        "nobyfng": "FNG",
+    }
+
+    def _update_community_filter_options(self):
+        if not hasattr(self, "community_combo"):
+            return
+        keys = set()
+        servers = self.servers_data.get("servers", []) if self.servers_data else []
+        for srv in servers:
+            c = srv.get("community")
+            if c:
+                keys.add(c)
+        current = self.community_combo.currentData() or ""
+        self.community_combo.blockSignals(True)
+        self.community_combo.clear()
+        self.community_combo.addItem("全部社区", "")
+        for c in sorted(keys, key=lambda s: str(s).lower()):
+            self.community_combo.addItem(
+                self.COMMUNITY_LABELS.get(c, str(c).upper()), c
+            )
+        idx = self.community_combo.findData(current)
+        self.community_combo.setCurrentIndex(idx if idx >= 0 else 0)
+        self.community_combo.blockSignals(False)
+
+    def _on_community_filter_changed(self, index):
+        if self.servers_data:
+            self._refresh_server_tree(keep_view=False)
+            self._build_online_index()
+
     # ========== key / 排序 ==========
     @staticmethod
     def _server_key(srv):
@@ -1298,7 +1638,16 @@ class DDNetMonitor(QMainWindow):
                     if (s.get("info", s).get("game_type", "") or "").lower()
                     == filter_type.lower()
                 ]
+        comm = (
+            self.community_combo.currentData()
+            if hasattr(self, "community_combo")
+            else ""
+        )
+        if comm:
+            servers = [s for s in servers if (s.get("community") or "") == comm]
+
         name_kw = self.name_filter_edit.text().strip().lower()
+
         if name_kw:
             servers = [
                 s
@@ -1378,6 +1727,23 @@ class DDNetMonitor(QMainWindow):
         filtered = self._sorted_servers()
         self._last_shown_count = len(filtered)
 
+        online_players = 0
+        for srv in filtered:
+            info = srv.get("info", srv)
+            players = [
+                c
+                for c in (info.get("clients") or [])
+                if isinstance(c, dict) and c.get("is_player")
+            ]
+            if players:
+                online_players += len(players)
+            else:
+                online_players += int(info.get("num_players", 0) or 0)
+        if hasattr(self, "total_players_label"):
+            self.total_players_label.setText(
+                f"👥 {len(filtered)} 台 / 在线 {online_players} 人"
+            )
+
         self.tree.setUpdatesEnabled(False)
         self.tree.blockSignals(True)  # 防止 clear() 时触发一堆中间态刷新
         try:
@@ -1412,14 +1778,30 @@ class DDNetMonitor(QMainWindow):
         lat = f"{ms:.0f} ms" if ms and ms > 0 else ("超时" if ms == -1 else "")
 
         item = QTreeWidgetItem()
-        item.setText(0, name)
+        badges = server_badges(srv)
+        item.setText(0, f"{badges} {name}" if badges else name)
+        if badges:
+            item.setToolTip(
+                0,
+                f"{name}\n地区: {srv.get('location') or '—'}\n"
+                f"社区: {srv.get('community') or '—'}",
+            )
         item.setText(2, f"{len(players)}/{max_players}")
         item.setText(4, lat)
         item.setText(5, address)
         item.setData(0, Qt.UserRole, server_key)
         item.setData(
-            0, Qt.UserRole + 1, {"type": "server", "info": info, "address": address}
+            0,
+            Qt.UserRole + 1,
+            {
+                "type": "server",
+                "info": info,
+                "address": address,
+                "location": srv.get("location"),
+                "community": srv.get("community"),
+            },
         )
+
         f = item.font(0)
         f.setBold(True)
         item.setFont(0, f)
@@ -1447,7 +1829,7 @@ class DDNetMonitor(QMainWindow):
                 item.setData(0, Qt.UserRole + 2, map_name)  # 可见区渲染用
                 self._map_items.setdefault(map_name, []).append(item)
 
-                if meta is None or not meta.get("thumbnail"):
+                if meta is None:
                     self.crawler.enqueue_meta(map_name, priority=PRIO_BULK)
                 self._request_thumb(map_name, priority=PRIO_BULK)
 
@@ -1518,6 +1900,13 @@ class DDNetMonitor(QMainWindow):
             p_item.setFont(0, f)
 
         player_key = f"{server_key}|PLAYER|{pname}"
+        s_name, _, _ = skin_loader.skin_summary(cli.get("skin"))
+        p_item.setToolTip(
+            0,
+            f"{pname}\n战队: {(cli.get('clan') or '').strip() or '—'}\n"
+            f"皮肤: {s_name or '默认'}",
+        )
+
         p_item.setData(0, Qt.UserRole, player_key)
         p_item.setData(
             0,
@@ -1732,6 +2121,16 @@ class DDNetMonitor(QMainWindow):
             mi = info.get("map", {})
             map_name = mi.get("name", "") if isinstance(mi, dict) else ""
             pname = cli.get("name", "")
+
+            skin_dict = cli.get("skin") if isinstance(cli.get("skin"), dict) else {}
+            s_name, s_body, s_feet = skin_loader.skin_summary(skin_dict)
+            act = menu.addAction(f"🎨 查看皮肤: {s_name or '默认'}")
+            act.triggered.connect(
+                lambda checked=False, n=s_name, b=s_body, f=s_feet: self._open_skin_browser(
+                    n, b, f
+                )
+            )
+
             if pname:
                 act = menu.addAction(f"🔍 查看玩家信息: {pname}")
                 act.triggered.connect(
@@ -1913,13 +2312,21 @@ class DDNetMonitor(QMainWindow):
     # ========== 收藏面板右键 ==========
     def _on_fav_players_context_menu(self, pos):
         item = self.fav_players_tree.itemAt(pos)
+        menu = QMenu(self)
+
+        # 空白区域：手动添加收藏玩家
         if not item:
+            act = menu.addAction("➕ 手动添加收藏玩家…")
+            act.triggered.connect(self._add_fav_players_manually)
+            act = menu.addAction("📋 从剪贴板添加玩家")
+            act.triggered.connect(self._add_fav_players_from_clipboard)
+            menu.exec_(self.fav_players_tree.viewport().mapToGlobal(pos))
             return
+
         pname = item.data(0, Qt.UserRole) or ""
         if not pname:
             return
         online = bool(self._online_players.get(pname))
-        menu = QMenu(self)
         act = menu.addAction(f"🎯 跳转到位置: {pname}")
         act.triggered.connect(
             lambda checked=False, n=pname: self._goto_player_in_tree(n)
@@ -1940,6 +2347,45 @@ class DDNetMonitor(QMainWindow):
         act = menu.addAction("❌ 取消收藏")
         act.triggered.connect(lambda checked=False, n=pname: self._toggle_fav_player(n))
         menu.exec_(self.fav_players_tree.viewport().mapToGlobal(pos))
+
+    def _add_fav_players_from_text(self, raw):
+        """按分隔符拆出玩家名加入收藏；名字内部空格保留"""
+        raw = (raw or "").strip()
+        if not raw:
+            return
+        for sep in ("，", "、", "；", ";", "\n", "\r", "\t"):
+            raw = raw.replace(sep, ",")
+        names = []
+        for part in raw.split(","):
+            n = part.strip()
+            if n and n not in names:
+                names.append(n)
+        if not names:
+            return
+        added = [n for n in names if n not in self.fav_players]
+        for n in added:
+            self.fav_players.add(n)
+        if not added:
+            self.status_label.setText("这些玩家已经在收藏列表里了")
+            return
+        self._persist_favorites()
+        self._refresh_fav_players()
+        self._update_title()
+        self.status_label.setText("已添加收藏玩家: " + "、".join(added))
+
+    def _add_fav_players_manually(self):
+        text, ok = QInputDialog.getMultiLineText(
+            self,
+            "手动添加收藏玩家",
+            "输入玩家名（多个可用逗号、分号或换行分隔，名字中的空格会保留）：",
+            "",
+        )
+        if ok:
+            self._add_fav_players_from_text(text)
+
+    def _add_fav_players_from_clipboard(self):
+        cb = QApplication.clipboard()
+        self._add_fav_players_from_text(cb.text() if cb else "")
 
     def _on_fav_maps_context_menu(self, pos):
         item = self.fav_maps_tree.itemAt(pos)
@@ -1999,6 +2445,37 @@ class DDNetMonitor(QMainWindow):
         self.status_label.setText(
             f"已复制: {text[:40]}{'...' if len(text) > 40 else ''}"
         )
+
+    def _copy_from_detail_at(self, pos):
+        """详情面板点击复制：点 #RRGGBB 复制色值，点「皮肤:」后的名字复制皮肤名"""
+        cur = self.detail.cursorForPosition(pos)
+        text = cur.block().text()
+        col = cur.positionInBlock()
+
+        # 1) 落在 #RRGGBB 上 → 复制该色值
+        hexchars = "0123456789abcdefABCDEF"
+        i = 0
+        while True:
+            i = text.find("#", i)
+            if i < 0:
+                break
+            token = text[i : i + 7]
+            if len(token) == 7 and all(ch in hexchars for ch in token[1:]):
+                if i <= col <= i + 7:
+                    self._copy_text(token.upper())
+                    return True
+                i += 7
+            else:
+                i += 1
+
+        # 2) 落在「皮肤: xxx」的值上 → 复制皮肤名
+        if text.startswith("皮肤:") and col >= len("皮肤:"):
+            name = text[len("皮肤:") :].strip()
+            name = name.replace("⭐ 已收藏", "").strip()
+            if name and name != "默认":
+                self._copy_text(name)
+                return True
+        return False
 
     # ========== 搜索 ==========
     def _on_search(self):
@@ -2063,7 +2540,8 @@ class DDNetMonitor(QMainWindow):
             self.status_label.setText("没有可测量的服务器地址")
             return
         self._ping_running = True
-        self.ping_btn.setText("取消测量")
+        if hasattr(self, "ping_btn"):
+            self.ping_btn.setText("取消测量")
         self.status_label.setText(f"测量 0/{len(addresses)} ...")
         self.ping_worker = PingWorker(addresses, timeout=1.2, workers=40)
         self.ping_worker.ping_result.connect(self._on_ping_result)
@@ -2079,7 +2557,8 @@ class DDNetMonitor(QMainWindow):
 
     def _on_ping_finished(self):
         self._ping_running = False
-        self.ping_btn.setText("测延迟")
+        if hasattr(self, "ping_btn"):
+            self.ping_btn.setText("测延迟")
         self.status_label.setText("延迟测量完成")
         if self._sort_mode == "latency":
             self._refresh_server_tree()
@@ -2150,14 +2629,23 @@ class DDNetMonitor(QMainWindow):
         self._row(
             overview, "常用服务器", pd.get("favorite_server", {}).get("server", "?")
         )
+        if pd.get("hours_played_past_365_days"):
+            self._row(
+                overview, "近一年时长", f"{pd.get('hours_played_past_365_days')} 小时"
+            )
+        if pd.get("deleted_ranks"):
+            self._row(overview, "被删除记录", f"{len(pd['deleted_ranks'])} 条")
+
         ff = pd.get("first_finish", {})
         if ff:
             ts = datetime.fromtimestamp(ff.get("timestamp", 0)).strftime("%Y-%m-%d")
             self._row(
                 overview,
                 "首次完成",
-                f"{unescape_map_name(ff.get('map', '?'))}  {ff.get('time', 0):.2f}s  ({ts})",
+                f"{unescape_map_name(ff.get('map', '?'))}  "
+                f"{self._fmt_time(ff.get('time', 0))}  ({ts})",
             )
+
         self.player_tree.addTopLevelItem(overview)
 
         tn = QTreeWidgetItem(["📅 时间维度", "", "", ""])
@@ -2180,6 +2668,51 @@ class DDNetMonitor(QMainWindow):
                 )
             )
         self.player_tree.addTopLevelItem(tn)
+        act = pd.get("activity") or []
+        if act:
+            an = QTreeWidgetItem(["📈 活跃度", "", "", ""])
+            an.setData(0, Qt.UserRole, "activity")
+            an.setExpanded(False)
+            by_month = {}
+            for row in act:
+                d = str(row.get("date") or "")
+                h = float(row.get("hours_played") or 0)
+                if len(d) >= 7:
+                    by_month[d[:7]] = by_month.get(d[:7], 0.0) + h
+            for ym in sorted(by_month)[-12:]:
+                an.addChild(
+                    QTreeWidgetItem([f"  {ym}", f"{by_month[ym]:.0f} 小时", "", ""])
+                )
+            total365 = pd.get("hours_played_past_365_days")
+            if total365:
+                an.addChild(
+                    QTreeWidgetItem(["  近 365 天", f"{total365} 小时", "", ""])
+                )
+            self.player_tree.addTopLevelItem(an)
+
+        dr = pd.get("deleted_ranks") or []
+        if dr:
+            dn = QTreeWidgetItem(["🗑 被删除记录", "", "", ""])
+            dn.setData(0, Qt.UserRole, "deleted")
+            dn.setExpanded(False)
+            for r in dr[:100]:
+                ts = datetime.fromtimestamp(float(r.get("timestamp") or 0)).strftime(
+                    "%Y-%m-%d"
+                )
+                dt = datetime.fromtimestamp(float(r.get("deleted_at") or 0)).strftime(
+                    "%Y-%m-%d"
+                )
+                dn.addChild(
+                    QTreeWidgetItem(
+                        [
+                            f"  {unescape_map_name(r.get('map', '?'))}",
+                            self._fmt_time(r.get("time")),
+                            f"完成 {ts}",
+                            f"删除 {dt}",
+                        ]
+                    )
+                )
+            self.player_tree.addTopLevelItem(dn)
 
         for type_name, type_data in types.items():
             tp = type_data.get("points") or {}
@@ -2217,13 +2750,22 @@ class DDNetMonitor(QMainWindow):
                         f"  {map_name}",
                         f"排名 {md.get('rank', '?')}",
                         f"分数 {md.get('points', '?')}",
-                        f"{md.get('finishes', 0)} 次完成 · {md.get('time', 0):.2f}s",
+                        f"{md.get('finishes', 0)} 次完成 · "
+                        f"{self._fmt_time(md.get('time', 0))}",
                     ]
                 )
                 child.setData(0, Qt.UserRole, f"map:{map_name}")
-                child.setToolTip(
-                    0, map_tooltip(map_name, map_meta_memory.get(map_name))
-                )
+                tip = map_tooltip(map_name, map_meta_memory.get(map_name))
+                if md.get("total_finishes"):
+                    tip += f"\n全服完成: {md['total_finishes']} 次"
+                if md.get("first_finish"):
+                    ft = datetime.fromtimestamp(float(md["first_finish"])).strftime(
+                        "%Y-%m-%d"
+                    )
+                    tip += f"\n你的首次完成: {ft}"
+                if md.get("team_rank"):
+                    tip += f"\n团队排名: {md['team_rank']}"
+                child.setToolTip(0, tip)
                 # 不在这里挂图标：展开 + 滚入视口才处理
                 t.addChild(child)
                 self._ptree_items.setdefault(map_name, []).append(child)
@@ -2235,16 +2777,18 @@ class DDNetMonitor(QMainWindow):
         rc.setExpanded(False)
         for f in pd.get("last_finishes", []) or []:
             ts = datetime.fromtimestamp(f.get("timestamp", 0)).strftime("%m-%d %H:%M")
-            rc.addChild(
-                QTreeWidgetItem(
-                    [
-                        f"  {unescape_map_name(f.get('map', '?'))}",
-                        f.get("type", ""),
-                        f"{f.get('time', 0):.2f}s",
-                        f"{f.get('country', '')}  {ts}",
-                    ]
-                )
+            mname = unescape_map_name(f.get("map", "?"))
+            child = QTreeWidgetItem(
+                [
+                    f"  {mname}",
+                    f.get("type", ""),
+                    self._fmt_time(f.get("time", 0)),
+                    f"{f.get('country', '')}  {ts}",
+                ]
             )
+            child.setData(0, Qt.UserRole, f"map:{mname}")
+            rc.addChild(child)
+            self._ptree_items.setdefault(mname, []).append(child)
         self.player_tree.addTopLevelItem(rc)
 
         pt = QTreeWidgetItem(["🤝 常用伙伴", "", "", ""])
@@ -2268,6 +2812,8 @@ class DDNetMonitor(QMainWindow):
             restore(self.player_tree.topLevelItem(i))
         self._restore_view(self.player_tree, *view)
         self._enqueue_expanded_ptree_thumbs()
+        self._ptree_search_reset()
+        self._apply_ptree_sort()
         self.player_tree.setUpdatesEnabled(True)
 
     def _on_player_tree_expanded(self, item):
@@ -2292,6 +2838,138 @@ class DDNetMonitor(QMainWindow):
         for i in range(self.player_tree.topLevelItemCount()):
             walk(self.player_tree.topLevelItem(i))
 
+    # ---------- 档案搜索 / 排序 ----------
+    def _ptree_search_reset(self, *_):
+        self._ptree_search_hits = []
+        self._ptree_search_idx = -1
+        self._ptree_search_keyword = ""
+
+    def _ptree_search_next(self):
+        kw = self.ptree_search.text().strip().lower()
+        if not kw:
+            return
+
+        def alive(it):
+            try:
+                it.text(0)
+                return True
+            except RuntimeError:
+                return False
+
+        need_rebuild = (
+            not self._ptree_search_hits
+            or self._ptree_search_keyword != kw
+            or not all(alive(it) for it in self._ptree_search_hits)
+        )
+        if need_rebuild:
+            hits = []
+
+            def walk(it):
+                try:
+                    text = " ".join(it.text(c) for c in range(4)).lower()
+                except RuntimeError:
+                    return
+                if kw in text:
+                    hits.append(it)
+                for i in range(it.childCount()):
+                    walk(it.child(i))
+
+            for i in range(self.player_tree.topLevelItemCount()):
+                walk(self.player_tree.topLevelItem(i))
+            self._ptree_search_hits = hits
+            self._ptree_search_idx = -1
+            self._ptree_search_keyword = kw
+
+        if not self._ptree_search_hits:
+            self.status_label.setText(f"档案中未找到：{kw}")
+            return
+
+        self._ptree_search_idx = (self._ptree_search_idx + 1) % len(
+            self._ptree_search_hits
+        )
+        it = self._ptree_search_hits[self._ptree_search_idx]
+
+        try:
+            p = it.parent()
+            while p is not None:
+                p.setExpanded(True)
+                p = p.parent()
+            self.player_tree.setCurrentItem(it)
+            self.player_tree.scrollToItem(it, QTreeWidget.PositionAtCenter)
+            label = it.text(0).strip()
+        except RuntimeError:
+            # 极少数情况下缓存刚失效：重建后重来一次
+            self._ptree_search_reset()
+            self._ptree_search_next()
+            return
+
+        self.status_label.setText(
+            f"档案匹配 {self._ptree_search_idx + 1}/"
+            f"{len(self._ptree_search_hits)}：{label}"
+        )
+
+    def _on_ptree_sort_changed(self, *_):
+        self._apply_ptree_sort()
+
+    @staticmethod
+    def _num_after(text, prefix=""):
+        t = str(text or "")
+        if prefix:
+            t = t.replace(prefix, "")
+        m = re.search(r"-?\d+(?:\.\d+)?", t)
+        return float(m.group()) if m else 0.0
+
+    def _apply_ptree_sort(self):
+        if not hasattr(self, "ptree_sort_combo"):
+            return
+        mode = self.ptree_sort_combo.currentData() or "default"
+        if mode == "default":
+            return
+        self.player_tree.setUpdatesEnabled(False)
+        try:
+            for i in range(self.player_tree.topLevelItemCount()):
+                top = self.player_tree.topLevelItem(i)
+                if top.childCount() < 2:
+                    continue
+                kids = [top.child(j) for j in range(top.childCount())]
+                if mode == "name":
+                    kids.sort(key=lambda it: it.text(0).strip().lower())
+                elif mode == "rank":
+                    kids.sort(key=lambda it: self._num_after(it.text(1), "排名"))
+                elif mode == "points":
+                    kids.sort(key=lambda it: -self._num_after(it.text(2), "分数"))
+                elif mode == "finishes":
+                    kids.sort(key=lambda it: -self._num_after(it.text(3)))
+                else:
+                    continue
+                top.takeChildren()
+                top.addChildren(kids)
+        finally:
+            self.player_tree.setUpdatesEnabled(True)
+
+    @staticmethod
+    def _fmt_time(sec):
+        """123.45   -> 123.45秒 (2分3.45秒)
+        3725.5    -> 3725.50秒 (1小时2分5.50秒)
+        """
+        try:
+            s = float(sec or 0.0)
+        except (TypeError, ValueError):
+            s = 0.0
+        if s < 0:
+            s = 0.0
+
+        h = int(s // 3600)
+        m = int((s % 3600) // 60)
+        r = s % 60
+
+        if h:
+            return f"{s:.2f}秒 ({h}小时{m}分{r:.2f}秒)"
+        if m:
+            return f"{s:.2f}秒 ({m}分{r:.2f}秒)"
+        return f"{s:.2f}秒"
+
+
     @staticmethod
     def _row(parent, label, value):
         parent.addChild(QTreeWidgetItem([f"  {label}", str(value), "", ""]))
@@ -2315,6 +2993,9 @@ class DDNetMonitor(QMainWindow):
         info = payload["info"]
         address = payload.get("address", "")
         mi = info.get("map", {})
+        msize = mi.get("size") if isinstance(mi, dict) else None
+        msha = (mi.get("sha256") or "")[:8] if isinstance(mi, dict) else ""
+        murl = mi.get("url") if isinstance(mi, dict) else ""
         map_name = mi.get("name", "?") if isinstance(mi, dict) else "?"
         ms = self.server_ping.get(address, None)
         lat = f"{ms:.0f} ms" if ms and ms > 0 else ("超时" if ms == -1 else "未测量")
@@ -2331,10 +3012,15 @@ class DDNetMonitor(QMainWindow):
             f"最大玩家: {info.get('max_players', '?')}",
             f"需要登录: {info.get('requires_login', False)}",
             f"有密码: {info.get('passworded', False)}",
+            f"地区: {payload.get('location') or '—'}  社区: {payload.get('community') or '—'}",
+            f"计分方式: {info.get('client_score_kind') or '—'}",
             "",
             "提示：右键可收藏地图、打开地图、复制信息",
             "",
             "玩家列表:",
+            f"地图文件: {msize / 1048576:.1f} MB" if msize else "地图文件: —",
+            f"地图校验: {msha or '—'}",
+            f"下载直链: {murl or '—'}",
         ]
         for c in info.get("clients", []):
             if isinstance(c, dict) and c.get("is_player"):
@@ -2344,6 +3030,13 @@ class DDNetMonitor(QMainWindow):
                 )
         self.detail.setPlainText("\n".join(lines))
 
+        # 清掉上一次（玩家详情 HTML）残留的字符格式，避免服务器信息整篇继承蓝色/白色
+        cur = QTextCursor(self.detail.document())
+        cur.select(QTextCursor.Document)
+        fmt = QTextCharFormat()
+        fmt.setForeground(self.detail.palette().color(QPalette.Text))
+        cur.setCharFormat(fmt)
+
     def _show_player_detail(self, payload):
         cli = payload["data"]
         info = payload["server"]
@@ -2352,6 +3045,7 @@ class DDNetMonitor(QMainWindow):
         lat = f"{ms:.0f} ms" if ms and ms > 0 else ("超时" if ms == -1 else "未测量")
         pname = cli.get("name", "?")
         fav = " ⭐ 已收藏" if pname in self.fav_players else ""
+        s_name, s_body, s_feet = skin_loader.skin_summary(cli.get("skin"))
 
         lines = [
             f"玩家: {pname}{fav}",
@@ -2361,11 +3055,82 @@ class DDNetMonitor(QMainWindow):
             f"分数: {cli.get('score', 0)}",
             f"队伍: {cli.get('team', 0)}",
             f"国家: {cli.get('country', '?')}",
+            f"战队: {(cli.get('clan') or '').strip() or '—'}",
+            f"皮肤: {s_name or '默认'}",
+            f"配色: 身体 {s_body.name().upper() if s_body else '默认'} / "
+            f"脚 {s_feet.name().upper() if s_feet else '默认'}",
             f"AFK: {cli.get('afk', False)}",
             "",
-            "提示：右键可收藏此玩家、查看档案、打开地图",
+            "提示：右键可操作；点击皮肤名或 #颜色值 可复制",
         ]
-        self.detail.setPlainText("\n".join(lines))
+        pal = self.detail.palette()
+        base_c = pal.color(QPalette.Text)
+        bg_c = pal.color(QPalette.Base)
+        lb = 0.299 * base_c.red() + 0.587 * base_c.green() + 0.114 * base_c.blue()
+        lg = 0.299 * bg_c.red() + 0.587 * bg_c.green() + 0.114 * bg_c.blue()
+        if abs(lb - lg) < 50:
+            base_c = QColor("#FFFFFF") if lg < 128 else QColor("#000000")
+        base = base_c.name()
+
+        parts = [
+            '<div style="margin:0;">' + self._decorate_line_html(ln) + "</div>"
+            for ln in lines
+        ]
+        _f = self.detail.font()
+        _fam = (_f.family() or "Consolas").replace("'", "")
+        _fsize = _f.pointSize() if _f.pointSize() > 0 else 10
+        self.detail.setHtml(
+            f"<div style=\"font-family:'{_fam}', monospace; "
+            f'font-size:{_fsize}pt; color:{base};">' + "".join(parts) + "</div>"
+        )
+
+    @staticmethod
+    def _esc_html(s):
+        return str(s).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+    def _decorate_line_html(self, line):
+        """单行 HTML：#RRGGBB 的背景色 = 该颜色；皮肤名蓝色下划线"""
+        hexchars = "0123456789abcdefABCDEF"
+        safe = self._esc_html(line)
+
+        out = []
+        i = 0
+        while True:
+            j = safe.find("#", i)
+            if j < 0:
+                out.append(safe[i:])
+                break
+            token = safe[j : j + 7]
+            if len(token) == 7 and all(ch in hexchars for ch in token[1:]):
+                c = QColor(token)
+                bright = (0.299 * c.red() + 0.587 * c.green() + 0.114 * c.blue()) > 140
+                fg = "#000000" if bright else "#FFFFFF"
+                out.append(safe[i:j])
+                out.append(
+                    f'<span style="background-color:{token.upper()}; color:{fg}; '
+                    f'text-decoration:underline;">{token.upper()}</span>'
+                )
+                i = j + 7
+            else:
+                out.append(safe[i : j + 1])
+                i = j + 1
+
+        html_line = "".join(out)
+
+        # 皮肤名单独重排：避免和颜色 span 混在一起
+        if line.startswith("皮肤:"):
+            val = line[len("皮肤:") :]
+            name = val.strip()
+            if name and name != "默认":
+                lead = len(val) - len(val.lstrip())
+                html_line = (
+                    "皮肤:"
+                    + "&nbsp;" * lead
+                    + '<span style="color:#3DAEE9; text-decoration:underline;">'
+                    + self._esc_html(name)
+                    + "</span>"
+                )
+        return html_line
 
     # ========== 地图元数据 / 缩略图回调 ==========
     def _on_meta_ready(self, map_name, meta):
@@ -2424,6 +3189,37 @@ class DDNetMonitor(QMainWindow):
             for i in range(it.childCount()):
                 stack.append(it.child(i))
 
+    def _iter_visible_items(self, tree):
+        """只遍历当前视口内的行（含已展开子项），折叠的子树不会被访问。"""
+        if tree.topLevelItemCount() == 0:
+            return
+        vp = tree.viewport().rect()
+        if vp.isEmpty():
+            return
+
+        idx = tree.indexAt(vp.topLeft() + QPoint(1, 1))
+        if not idx.isValid():
+            for i in range(tree.topLevelItemCount()):
+                it = tree.topLevelItem(i)
+                if tree.visualItemRect(it).isValid():
+                    idx = tree.indexFromItem(it)
+                    break
+        if not idx.isValid():
+            return
+
+        bottom = vp.bottom()
+        guard = 0
+        while idx.isValid() and guard < 2000:
+            guard += 1
+            item = tree.itemFromIndex(idx)
+            if item is None:
+                break
+            rect = tree.visualItemRect(item)
+            if rect.isValid() and rect.top() > bottom:
+                break
+            yield item
+            idx = tree.indexBelow(idx)
+
     @staticmethod
     def _item_map_name(item):
         name = item.data(0, Qt.UserRole + 2) or ""
@@ -2435,35 +3231,104 @@ class DDNetMonitor(QMainWindow):
         return ""
 
     def _request_thumb(self, name, priority=PRIO_BULK):
-        """同一条地图只发一次请求；但允许低→高优先级插队"""
+        """同一条地图只发一次请求；本地已有图直接跳过"""
         self._thumb_requested.add(name)
+        p = thumb_path(name)
+        if os.path.exists(p) and os.path.getsize(p) > 0:
+            return          # 本地缓存命中，_icon_from_cache 会直接读取，不必入队
         self.crawler.enqueue_thumb(name, priority=priority)
+
+    def _apply_skin_icons(self, tree):
+        if not tree.isVisible():
+            return
+        for item in self._iter_visible_items(tree):
+            key = item.data(0, Qt.UserRole)  # 便宜的字符串判断
+            if not (isinstance(key, str) and "|PLAYER|" in key):
+                continue
+            payload = item.data(0, Qt.UserRole + 1)  # 只有玩家行才取 dict
+            if not isinstance(payload, dict):
+                continue
+            icon = self._skin_icon_for(payload.get("data") or {})
+            if icon is None:
+                continue
+            try:
+                if item.icon(0).cacheKey() != icon.cacheKey():
+                    item.setIcon(0, icon)
+            except RuntimeError:
+                continue
+
+    def _skin_icon_for(self, cli):
+        name, body, feet = skin_loader.skin_summary(cli.get("skin"))
+        if not name:
+            return self._make_skin_missing_icon()
+
+        key = (
+            name,
+            body.rgba() if body else -1,
+            feet.rgba() if feet else -1,
+        )
+        icon = self._skin_icons.get(key)
+        if icon is not None:
+            return icon
+
+        path = skin_loader.find_skin(self._skin_dir(), name)
+        if not path:
+            return self._make_skin_missing_icon()
+
+        h = max(
+            20,
+            int(
+                round(
+                    int(self.settings.get("skin_thumb_size", 48))
+                    * getattr(self, "_ui_scale_factor", 1.0)
+                )
+            ),
+        )
+        pm = tee_render.render_static_pixmap(path, h, body_color=body, feet_color=feet)
+        icon = QIcon(pm)
+        self._skin_icons[key] = icon
+        return icon
+
+    def _make_skin_missing_icon(self):
+        key = "_skin_missing"
+        icon = self._skin_icons.get(key)
+        if icon is not None:
+            return icon
+        sz = self.player_tree.iconSize()
+        w = max(24, sz.width())
+        h = max(18, sz.height())
+        pm = QPixmap(w, h)
+        pm.fill(QColor("#3a2020"))
+        p = QPainter(pm)
+        p.setPen(QColor("#e0b0b0"))
+        f = QFont("Microsoft YaHei", 8)
+        p.setFont(f)
+        p.drawText(pm.rect(), Qt.AlignCenter, "未找到皮肤")
+        p.end()
+        icon = QIcon(pm)
+        self._skin_icons[key] = icon
+        return icon
 
     def _apply_visible_icons(self):
         self._visible_pending = []
         self._apply_visible_in(self.tree, 1)
         self._apply_visible_in(self.player_tree, 0)
+        self._apply_skin_icons(self.tree)
 
     def _apply_visible_in(self, tree, col):
         if not tree.isVisible():
             return
 
         only_visible = bool(self.settings.get("visible_only", True))
-        vp = tree.viewport().rect()
+        items = (
+            self._iter_visible_items(tree) if only_visible else self._iter_items(tree)
+        )
 
-        for item in self._iter_items(tree):
-            # ① 先取地图名（这行丢了就会报 UnboundLocalError）
+        for item in items:
             name = self._item_map_name(item)
             if not name:
                 continue
 
-            # ② 需要时判断是否在视口内
-            if only_visible:
-                rect = tree.visualItemRect(item)
-                if not rect.isValid() or not rect.intersects(vp):
-                    continue
-
-            # ③ 有缓存直接用，没有就挂 loading 并排队
             icon = self._icon_from_cache(name)
             if icon is None:
                 if name in self._broken_thumbs:
@@ -2542,6 +3407,16 @@ class DDNetMonitor(QMainWindow):
         self._thumb_requested.discard(map_name)
         self._pending_scan.start()  # 关键：让可见区重算，换成“无图”
 
+    def _open_crawl_monitor(self):
+        dlg = getattr(self, "_crawl_monitor", None)
+        if dlg is None:
+            self._crawl_monitor = CrawlMonitorDialog(self.crawler, self)
+        else:
+            self._crawl_monitor.crawler = self.crawler
+        self._crawl_monitor.show()
+        self._crawl_monitor.raise_()
+        self._crawl_monitor.activateWindow()
+
     def _on_crawler_queue(self, pending):
         if pending > 0:
             self.crawler_status_label.setText(f"🐢 爬取队列: {pending} 个任务")
@@ -2563,6 +3438,35 @@ class DDNetMonitor(QMainWindow):
             return
         self._open_map(unescape_map_name(map_name))
 
+
+    # ========== 托盘 ==========
+    def _show_main_window(self):
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
+
+    def _on_tray_activated(self, reason):
+        # 左键单击 / 双击托盘图标：显示主窗口
+        if reason in (QSystemTrayIcon.Trigger, QSystemTrayIcon.DoubleClick):
+            self._show_main_window()
+
+    def _open_settings_from_tray(self):
+        self._show_main_window()
+        self._open_settings()
+
+    def _quit_app(self):
+        self._really_quit = True
+        try:
+            if hasattr(self, "crawler") and self.crawler.isRunning():
+                self.crawler.stop()
+                self.crawler.wait(3000)
+        except Exception:
+            pass
+        if hasattr(self, "tray"):
+            self.tray.hide()
+        QApplication.instance().quit()
+
+
     # ========== 关闭窗口 ==========
     def closeEvent(self, event):
         try:
@@ -2576,6 +3480,20 @@ class DDNetMonitor(QMainWindow):
 
 if __name__ == "__main__":
     app = QApplication(sys.argv)
+
+    # Windows 任务栏图标需要 AppUserModelID，否则可能仍显示 python.exe 图标
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(
+                "DDnetGI.App"
+            )
+        except Exception:
+            pass
+
+    _icon_path = os.path.join(RES_DIR, "icon_1.ico")
+    if os.path.exists(_icon_path):
+        app.setWindowIcon(QIcon(_icon_path))
 
     settings = load_settings(SETTINGS_FILE)
     theme.apply_theme(app, settings.get("theme"))  # 首次运行设置窗也带主题
