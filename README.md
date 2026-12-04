@@ -188,6 +188,11 @@ DDnet_getinfo/
 
 ---
 
+
+## 下载
+- [DDnetGI_win64](https://qy3.lanzoub.com/iOB0H4ie582h) (密码:h1so)
+
+
 ## ⚠️ 说明
 - 本项目为个人学习 / 自用工具，可能与官方客户端行为存在差异
 - 未设置皮肤路径时，默认读取自本地 DDNet 皮肤目录
