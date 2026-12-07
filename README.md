@@ -129,13 +129,13 @@ pip install PyQt5 requests
 
 在项目根目录使用 **PowerShell** 执行：
 
+### 1. 安装 PyInstaller
 ```powershell
-# 1. 安装 PyInstaller
 pip install pyinstaller
 ```
 
+### 2. 带图标打包
 ```powershell
-# 2. 带图标打包
 pyinstaller -F -w -i "res\icon_1.ico" -n DDnetGI "main.py" && Move-Item -Path "dist\DDnetGI.exe" -Destination "." -Force
 ```
 
