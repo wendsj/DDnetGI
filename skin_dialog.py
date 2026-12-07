@@ -31,6 +31,7 @@ class SkinPreview(QWidget):
         self._eye_key = "eye_normal"
         self._body_color = None
         self._feet_color = None
+        self._bg_mode = "checker"
 
         # 缩放 / 平移
         self._zoom = 1.0
@@ -59,6 +60,22 @@ class SkinPreview(QWidget):
 
         bl.addWidget(self.eye_label)
         bl.addWidget(self.eye_combo)
+
+        self.bg_label = QLabel("背景:")
+        self.bg_combo = QComboBox()
+        for label, key in (
+            ("棋盘", "checker"),
+            ("黑", "black"),
+            ("白", "white"),
+            ("灰", "gray"),
+        ):
+            self.bg_combo.addItem(label, key)
+        self.bg_combo.setFixedWidth(100)
+        self.bg_combo.setToolTip("预览背景")
+        self.bg_combo.currentIndexChanged.connect(self._on_bg_changed)
+
+        bl.addWidget(self.bg_label)
+        bl.addWidget(self.bg_combo)
         bl.addStretch(1)
 
         _base = self.palette().color(QPalette.Base).name()
@@ -108,6 +125,10 @@ class SkinPreview(QWidget):
     # ---------- 表情 / 眨眼 ----------
     def _on_eye_changed(self, idx):
         self._eye_key = self.eye_combo.itemData(idx) or "eye_normal"
+        self.update()
+
+    def _on_bg_changed(self, idx):
+        self._bg_mode = self.bg_combo.itemData(idx) or "checker"
         self.update()
 
     def _schedule_blink(self):
@@ -207,12 +228,19 @@ class SkinPreview(QWidget):
         p.setRenderHint(QPainter.SmoothPixmapTransform)
 
         w, h = self.width(), self.height()
-        cell = 12
-        c1, c2 = QColor(42, 45, 54), QColor(52, 56, 66)
-        for y in range(0, h, cell):
-            for x in range(0, w, cell):
-                p.fillRect(x, y, cell, cell,
-                           c1 if ((x // cell + y // cell) % 2 == 0) else c2)
+        if self._bg_mode == "black":
+            p.fillRect(self.rect(), QColor(0, 0, 0))
+        elif self._bg_mode == "white":
+            p.fillRect(self.rect(), QColor(255, 255, 255))
+        elif self._bg_mode == "gray":
+            p.fillRect(self.rect(), QColor(128, 128, 128))
+        else:
+            cell = 12
+            c1, c2 = QColor(42, 45, 54), QColor(52, 56, 66)
+            for y in range(0, h, cell):
+                for x in range(0, w, cell):
+                    p.fillRect(x, y, cell, cell,
+                               c1 if ((x // cell + y // cell) % 2 == 0) else c2)
 
         if not self._cache:
             p.setPen(QColor(200, 130, 130))

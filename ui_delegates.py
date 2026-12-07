@@ -68,6 +68,9 @@ class TwoLineDelegate(QStyledItemDelegate):
 
         # 先让样式画背景 / 选中态 / 图标，文字留空自己画
         opt.text = ""
+        bg = index.data(Qt.BackgroundRole)
+        if isinstance(bg, QBrush) and bg.style() != Qt.NoBrush:
+            painter.fillRect(option.rect, bg)
         style.drawControl(QStyle.CE_ItemViewItem, opt, painter, opt.widget)
 
         rect = style.subElementRect(QStyle.SE_ItemViewItemText, opt, opt.widget)

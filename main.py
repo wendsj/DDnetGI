@@ -30,11 +30,15 @@ from PyQt5.QtWidgets import (
     QDialog,
     QInputDialog,
     QSystemTrayIcon,
+    QCheckBox,
+    QGroupBox,
 )
 
 
+
+
 import shutil
-from PyQt5.QtCore import QThread, pyqtSignal, QTimer, Qt, QUrl, QSize, QEvent, QPoint
+from PyQt5.QtCore import QThread, pyqtSignal, QTimer, Qt, QUrl, QSize, QEvent, QPoint,QByteArray
 
 
 from app_settings import load_settings, save_settings, SettingsDialog
@@ -43,18 +47,21 @@ import theme
 
 from PyQt5.QtGui import (
     QColor,
+    QBrush,
     QFont,
     QFontDatabase,
-    QFontMetrics,
     QDesktopServices,
     QPixmap,
     QIcon,
     QMovie,
     QPainter,
+    QFontMetrics,
     QPalette,
     QTextCursor,
-    QTextCharFormat,
+    QTextCharFormat
 )
+
+
 
 from thumb_loader import thumb_path, unescape_map_name
 
@@ -621,8 +628,10 @@ class DDNetMonitor(QMainWindow):
                 "按最大容量",
                 "按服务器名称",
                 "按地图名称",
+                "按地图完成",
             ]
         )
+
         self.sort_combo.currentIndexChanged.connect(self._on_sort_changed)
         tl.addWidget(self.sort_combo)
 
@@ -642,19 +651,21 @@ class DDNetMonitor(QMainWindow):
         tl.addWidget(self.settings_btn)
 
         # ---- 三栏 ----
-        main_splitter = QSplitter(Qt.Horizontal)
+        self.main_splitter = QSplitter(Qt.Horizontal)
+        main_splitter = self.main_splitter
 
         # ---- 左：服务器 / 玩家树 ----
         self.tree = QTreeWidget()  # ① 创建
         self.tree.setHeaderLabels(
-            ["服务器 / 玩家", "地图 / Team", "人数", "分数", "延迟", "地址"]
+            ["服务器 / 玩家", "地图 / Team", "人数 / 战队", "状态", "地址", "延迟"]
         )
         self.tree.setColumnWidth(0, 220)
-        self.tree.setColumnWidth(1, 380)
-        self.tree.setColumnWidth(2, 60)
+        self.tree.setColumnWidth(1, 360)
+        self.tree.setColumnWidth(2, 90)
         self.tree.setColumnWidth(3, 60)
-        self.tree.setColumnWidth(4, 70)
-        self.tree.setColumnWidth(5, 220)
+        self.tree.setColumnWidth(4, 220)
+        self.tree.setColumnWidth(5, 70)
+
         self.tree.setIconSize(QSize(80, 60))  # ② 原有
         self.tree.setUniformRowHeights(True)  # ③ 新增
         self.tree.setWordWrap(True)  # ③ 新增
@@ -678,6 +689,7 @@ class DDNetMonitor(QMainWindow):
         self.detail.setReadOnly(True)
         self.detail.setFont(QFont("Consolas", 10))
         main_splitter.addWidget(self.detail)
+        self.detail.setVisible(bool(self.settings.get("show_detail", True)))
 
         # ---- 右侧面板容器 + 标题行 ----
         player_panel = QWidget()
@@ -843,6 +855,10 @@ class DDNetMonitor(QMainWindow):
         self._thumb_icons = {}  # map_name -> QIcon（复用，避免每次 new）
         self._skin_icons = {}  # (name, body, feet) -> QIcon，皮肤缩略图缓存
         self._ptree_items = {}  # map_name -> [档案树里的 QTreeWidgetItem]
+        self._profile_map_index = {}  # 当前档案：地图名(casefold) -> 完成信息
+        self._pending_profile_map_jump = None  # (玩家名, 地图名) 等档案加载后跳转
+        self._saved_tree_top = ("", 0, 0)
+        self._tree_top_restored = True
         self._fetching = False  # 防止 10 秒定时器把请求堆叠
         self._player_sig = None  # 档案数据指纹，没变就不重建树
 
@@ -863,6 +879,10 @@ class DDNetMonitor(QMainWindow):
         self._fps_timer.setInterval(1000)
         self._fps_timer.timeout.connect(self._update_fps)
         self._fps_timer.start()
+
+        self._restore_window_state()
+        self.start_fetch()
+
 
         self._apply_ui_settings()
         self.start_fetch()
@@ -995,6 +1015,7 @@ QMenu::item:selected {{ background-color: {accent}; color: #ffffff; }}
         tree_font = QFont(fam, max(6, fsize - 1))
         tree_font.setBold(bold)
         tree_font.setItalic(italic)
+        anim = bool(s.get("tree_animated", True))
         for tv in (
             self.tree,
             self.player_tree,
@@ -1002,8 +1023,11 @@ QMenu::item:selected {{ background-color: {accent}; color: #ffffff; }}
             self.fav_maps_tree,
         ):
             tv.setFont(tree_font)
+            tv.setAnimated(anim)
 
         self.detail.setFont(QFont(fam, fsize))
+        self.detail.setVisible(bool(s.get("show_detail", True)))
+
         self.player_title.setFont(QFont(fam, fsize + 1, QFont.Bold))
 
         map_h = max(24, int(round(int(s.get("thumb_size", 60)) * scale)))
@@ -1061,6 +1085,7 @@ QMenu::item:selected {{ background-color: {accent}; color: #ffffff; }}
             on_test_ping=self._start_ping,
         )
         self._settings_dlg = dlg
+
         try:
             accepted = dlg.exec_() == QDialog.Accepted
         finally:
@@ -1203,6 +1228,7 @@ QMenu::item:selected {{ background-color: {accent}; color: #ffffff; }}
         self.worker.data_ready.connect(self._on_data_ready)
         self.worker.error_occurred.connect(self._on_error)
         self.worker.start()
+
 
     def _on_data_ready(self, servers, player, elapsed):
         if (
@@ -1353,6 +1379,8 @@ QMenu::item:selected {{ background-color: {accent}; color: #ffffff; }}
             self.right_tabs.setCurrentIndex(0)
             return
         self.current_player = name
+        self._profile_map_index = {}
+        self._refresh_server_map_texts()
         self._update_title()
         self.status_label.setText(f"正在加载玩家 {name} 的数据...")
 
@@ -1364,11 +1392,26 @@ QMenu::item:selected {{ background-color: {accent}; color: #ffffff; }}
 
     def _on_player_data_ready(self, data):
         self.player_data = data
+        self._build_profile_map_index()
         self._refresh_player_tree()
+        self._refresh_server_map_texts()
+        if self._sort_mode == "completed":
+            self._refresh_server_tree(keep_view=True)
         self.status_label.setText(f"已加载玩家 {self.current_player} 的数据")
+
+        pending = getattr(self, "_pending_profile_map_jump", None)
+        if pending and pending[0] == self.current_player:
+            self._pending_profile_map_jump = None
+            map_name = pending[1]
+            if not self._goto_profile_map(map_name, quiet=True):
+                self.status_label.setText(
+                    f"{pending[0]} 没有完成该地图：{map_name}"
+                )
+
 
     def _on_player_data_error(self, msg):
         self.status_label.setText(msg)
+
 
     # ========== 收藏 ==========
     def _persist_favorites(self):
@@ -1682,6 +1725,48 @@ QMenu::item:selected {{ background-color: {accent}; color: #ffffff; }}
             name = mi.get("name", "") if isinstance(mi, dict) else ""
             return (name or "").lower()
 
+        def finished_key(srv):
+            """当前档案已完成 → (1, -完成时间)，未完成 → (0, 0)"""
+            info = srv.get("info", srv)
+            mi = info.get("map", {})
+            name = mi.get("name", "") if isinstance(mi, dict) else ""
+            md = self._profile_map_info(name)
+            if not md:
+                return (0, 0.0)
+            try:
+                t = float(md.get("time") or 0)
+            except (TypeError, ValueError):
+                t = 0.0
+            return (1, -t)
+
+        if self._sort_mode == "players":
+            # 人数相同再按服务器名，避免每次刷新顺序乱跳
+            servers.sort(
+                key=lambda s: (player_count(s), name_key(s)),
+                reverse=self._sort_desc,
+            )
+        elif self._sort_mode == "latency":
+            servers.sort(key=latency, reverse=self._sort_desc)
+        elif self._sort_mode == "capacity":
+            servers.sort(
+                key=lambda s: (cap_key(s), player_count(s)),
+                reverse=self._sort_desc,
+            )
+        elif self._sort_mode == "map":
+            servers.sort(
+                key=lambda s: (map_key(s), name_key(s)),
+                reverse=self._sort_desc,
+            )
+        elif self._sort_mode == "completed":
+            servers.sort(
+                key=lambda s: (finished_key(s), name_key(s)),
+                reverse=self._sort_desc,
+            )
+        else:  # "name"
+            servers.sort(key=name_key, reverse=self._sort_desc)
+        return servers
+
+
         if self._sort_mode == "players":
             # 人数相同再按服务器名，避免每次刷新顺序乱跳
             servers.sort(
@@ -1706,12 +1791,15 @@ QMenu::item:selected {{ background-color: {accent}; color: #ffffff; }}
 
     def _on_sort_changed(self, index):
         # 顺序必须和 sort_combo.addItems 一一对应
-        modes = ["players", "latency", "capacity", "name", "map"]
+        modes = ["players", "latency", "capacity", "name", "map", "completed"]
         self._sort_mode = modes[index] if 0 <= index < len(modes) else "players"
-        # 人数 / 容量 / 延迟默认降序；名称 / 地图默认升序
-        self._sort_desc = self._sort_mode in ("players", "capacity", "latency")
+        # 人数 / 容量 / 延迟 / 地图完成默认降序；名称 / 地图默认升序
+        self._sort_desc = self._sort_mode in (
+            "players", "capacity", "latency", "completed"
+        )
         self._update_sort_btn()
         self._refresh_server_tree(keep_view=False)
+
 
     def _toggle_sort_order(self):
         self._sort_desc = not self._sort_desc
@@ -1721,45 +1809,133 @@ QMenu::item:selected {{ background-color: {accent}; color: #ffffff; }}
     def _update_sort_btn(self):
         self.sort_order_btn.setText("↓ 降序" if self._sort_desc else "↑ 升序")
 
+
+    def _servers_signature(self, servers):
+        """只包含树里实际显示的字段；用于判断是否需要重建"""
+        out = []
+        for srv in servers:
+            info = srv.get("info", srv) or {}
+            mi = info.get("map", {})
+            map_name = mi.get("name", "") if isinstance(mi, dict) else ""
+
+            players = []
+            for c in info.get("clients", []) or []:
+                if isinstance(c, dict) and c.get("is_player"):
+                    players.append((
+                        c.get("name", ""),
+                        (c.get("clan") or "").strip(),
+                        c.get("team", 0),
+                        bool(c.get("afk", False)),
+                        c.get("score", 0),
+                    ))
+            players.sort(key=lambda x: (x[0], x[1], x[2]))
+
+            out.append((
+                self._server_key(srv),
+                info.get("name", ""),
+                map_name,
+                info.get("max_players", 0),
+                tuple(srv.get("addresses", [])[:1]),
+                server_badges(srv),
+                tuple(players),
+            ))
+        return tuple(out)
+
+
+
     # ========== 服务器树 ==========
     def _refresh_server_tree(self, keep_view=True):
-        self._save_tree_state(keep_view=keep_view)
         filtered = self._sorted_servers()
         self._last_shown_count = len(filtered)
 
-        online_players = 0
-        for srv in filtered:
-            info = srv.get("info", srv)
-            players = [
-                c
-                for c in (info.get("clients") or [])
-                if isinstance(c, dict) and c.get("is_player")
-            ]
-            if players:
-                online_players += len(players)
-            else:
-                online_players += int(info.get("num_players", 0) or 0)
-        if hasattr(self, "total_players_label"):
-            self.total_players_label.setText(
-                f"👥 {len(filtered)} 台 / 在线 {online_players} 人"
-            )
+        desired = [(self._server_key(s), s) for s in filtered]
+        desired_keys = [k for k, _ in desired]
 
+        # 记录刷新前的当前项 / 选中项
+        cur = self.tree.currentItem()
+        cur_key = cur.data(0, Qt.UserRole) if cur else None
+        selected_keys = [
+            it.data(0, Qt.UserRole)
+            for it in self.tree.selectedItems()
+            if it.data(0, Qt.UserRole)
+        ]
+
+        self.tree.setAnimated(False)
+        self.tree.setAnimated(False)
         self.tree.setUpdatesEnabled(False)
-        self.tree.blockSignals(True)  # 防止 clear() 时触发一堆中间态刷新
+        self.tree.viewport().setUpdatesEnabled(False)
+        self.tree.blockSignals(True)
         try:
-            self.tree.clear()
-            self._item_map.clear()
-            self._map_items.clear()
-            for srv in filtered:
-                self._add_server_node(srv)
+            # 1) 删除已经不存在的服务器
+            want = set(desired_keys)
+            for i in range(self.tree.topLevelItemCount() - 1, -1, -1):
+                it = self.tree.topLevelItem(i)
+                k = it.data(0, Qt.UserRole)
+                if k not in want:
+                    self._drop_top_item(it)
+                    self.tree.takeTopLevelItem(i)
+
+            # 2) 按目标顺序更新 / 新增 / 移动
+            for idx, (key, srv) in enumerate(desired):
+                item = self._item_map.get(key)
+                is_new = item is None
+                if is_new:
+                    self._add_server_node(srv)
+                    item = self._item_map.get(key)
+
+                if item is None:
+                    continue
+
+                cur = self.tree.indexOfTopLevelItem(item)
+                if cur != idx:
+                    self.tree.takeTopLevelItem(cur)
+                    self.tree.insertTopLevelItem(idx, item)
+
+                if not is_new:
+                    self._update_server_node(item, srv)
         finally:
-            # 无论是否异常，必须恢复渲染，否则界面永久冻住
             self.tree.blockSignals(False)
-            self._restore_tree_state()
+            self.tree.setAnimated(
+                bool(self.settings.get("tree_animated", True))
+            )
+            self.tree.viewport().setUpdatesEnabled(True)
             self.tree.setUpdatesEnabled(True)
 
+
+        # 恢复刷新前的选中项（移动节点可能把选中清掉）
+        if cur_key:
+            it = self._item_map.get(cur_key)
+            if it is not None:
+                self.tree.setCurrentItem(it)
+
+        for k in selected_keys:
+            it = self._item_map.get(k)
+            if it is not None:
+                it.setSelected(True)
+
+        if not keep_view:
+            self.tree.scrollToTop()
+
         self._tree_version += 1
-        self._pending_scan.start()  # ← 建完树后重算可见区
+        self._pending_scan.start()
+
+    def _drop_top_item(self, item):
+        """删除顶层 item 前，清理所有缓存引用"""
+        old_map = item.data(0, Qt.UserRole + 2)
+        if old_map:
+            lst = self._map_items.get(old_map)
+            if lst and item in lst:
+                lst.remove(item)
+
+        for i in range(item.childCount()):
+            k = item.child(i).data(0, Qt.UserRole)
+            if k:
+                self._item_map.pop(k, None)
+
+        k = item.data(0, Qt.UserRole)
+        if k:
+            self._item_map.pop(k, None)
+
 
     def _add_server_node(self, srv):
         info = srv.get("info", srv)
@@ -1787,24 +1963,25 @@ QMenu::item:selected {{ background-color: {accent}; color: #ffffff; }}
                 f"社区: {srv.get('community') or '—'}",
             )
         item.setText(2, f"{len(players)}/{max_players}")
-        item.setText(4, lat)
-        item.setText(5, address)
-        item.setData(0, Qt.UserRole, server_key)
-        item.setData(
-            0,
-            Qt.UserRole + 1,
-            {
-                "type": "server",
-                "info": info,
-                "address": address,
-                "location": srv.get("location"),
-                "community": srv.get("community"),
-            },
-        )
+        item.setText(4, self._clean_address(address))
+        item.setText(5, lat)
+        if item.data(0, Qt.UserRole) != server_key:
+            item.setData(0, Qt.UserRole, server_key)
 
-        f = item.font(0)
+        payload = {
+            "type": "server",
+            "info": info,
+            "address": address,
+            "location": srv.get("location"),
+            "community": srv.get("community"),
+        }
+        if item.data(0, Qt.UserRole + 1) != payload:
+            item.setData(0, Qt.UserRole + 1, payload)
+
+        f = QFont(item.font(0))
         f.setBold(True)
-        item.setFont(0, f)
+        if item.font(0) != f:
+            item.setFont(0, f)
         self.tree.addTopLevelItem(item)
         self._item_map[server_key] = item
 
@@ -1837,11 +2014,247 @@ QMenu::item:selected {{ background-color: {accent}; color: #ffffff; }}
         for cli in players:
             self._add_player_node(item, cli, info, address, server_key)
 
+
+    def _update_server_node(self, item, srv):
+        """原地更新一个服务器节点，不删除、不重建"""
+        info = srv.get("info", srv)
+        name = info.get("name") or "未命名服务器"
+        mi = info.get("map", {})
+        map_name = mi.get("name", "") if isinstance(mi, dict) else ""
+        addresses = srv.get("addresses", [])
+        address = addresses[0] if addresses else ""
+        clients = info.get("clients", []) or []
+        players = [
+            c for c in clients
+            if isinstance(c, dict) and c.get("is_player", False)
+        ]
+        max_players = info.get("max_players", 0)
+        server_key = self._server_key(srv)
+        ms = self.server_ping.get(address, None)
+        lat = f"{ms:.0f} ms" if ms and ms > 0 else ("超时" if ms == -1 else "")
+
+        badges = server_badges(srv)
+        col0 = f"{badges} {name}" if badges else name
+        if item.text(0) != col0:
+            item.setText(0, col0)
+
+        tip0 = (
+            f"{name}\n地区: {srv.get('location') or '—'}\n"
+            f"社区: {srv.get('community') or '—'}"
+        ) if badges else ""
+        if item.toolTip(0) != tip0:
+            item.setToolTip(0, tip0)
+
+        col2 = f"{len(players)}/{max_players}"
+        if item.text(2) != col2:
+            item.setText(2, col2)
+
+        col4 = self._clean_address(address)
+        if item.text(4) != col4:
+            item.setText(4, col4)
+
+        if item.text(5) != lat:
+            item.setText(5, lat)
+
+        item.setData(0, Qt.UserRole, server_key)
+        item.setData(
+            0,
+            Qt.UserRole + 1,
+            {
+                "type": "server",
+                "info": info,
+                "address": address,
+                "location": srv.get("location"),
+                "community": srv.get("community"),
+            },
+        )
+
+        f = item.font(0)
+        f.setBold(True)
+        item.setFont(0, f)
+
+        # ---- 地图列 ----
+        old_map = item.data(0, Qt.UserRole + 2)
+        if old_map and old_map != map_name:
+            lst = self._map_items.get(old_map)
+            if lst and item in lst:
+                lst.remove(item)
+
+        game_type = (info.get("game_type") or "").strip()
+        is_ddnet = game_type.lower() == "ddracenetwork"
+
+        if map_name:
+            if not is_ddnet:
+                text = self._non_ddnet_text(map_name)
+                if item.text(1) != text:
+                    item.setText(1, text)
+                tip = (
+                    f"{map_name}\n服务器类型：{game_type or '未知'}\n"
+                    "非 DDraceNetwork 服务器，ddnet.org 无此地图的类型/分数/缩略图"
+                )
+                if item.toolTip(1) != tip:
+                    item.setToolTip(1, tip)
+                self._apply_non_ddnet_style(item)
+
+                lst = self._map_items.get(map_name)
+                if lst and item in lst:
+                    lst.remove(item)
+            else:
+                # 从非 DDNet 地图切回 DDNet 时恢复列 1 字体/颜色
+                base_font = QFont(self.tree.font())
+                if item.font(1) != base_font:
+                    item.setFont(1, base_font)
+                if item.foreground(1) != QBrush():
+                    item.setData(1, Qt.ForegroundRole, None)
+
+                meta = map_meta_memory.get(map_name)
+                text = self._map_cell_text(map_name, meta)
+                if item.text(1) != text:
+                    item.setText(1, text)
+                tip = map_tooltip(map_name, meta)
+                if item.toolTip(1) != tip:
+                    item.setToolTip(1, tip)
+
+                if item.data(0, Qt.UserRole + 2) != map_name:
+                    item.setData(0, Qt.UserRole + 2, map_name)
+                lst = self._map_items.setdefault(map_name, [])
+                if item not in lst:
+                    lst.append(item)
+
+                if meta is None:
+                    self.crawler.enqueue_meta(map_name, priority=PRIO_BULK)
+                if self._icon_from_cache(map_name) is None:
+                    self._request_thumb(map_name, priority=PRIO_BULK)
+        else:
+            if item.text(1):
+                item.setText(1, "")
+            if item.data(0, Qt.UserRole + 2) is not None:
+                item.setData(0, Qt.UserRole + 2, None)
+
+        players.sort(key=lambda c: c.get("score", 0), reverse=True)
+        self._sync_player_nodes(item, players, info, address, server_key)
+
+    def _sync_player_nodes(self, parent, players, info, address, server_key):
+        """按玩家 key 原地增删改子节点，不重建整个服务器节点"""
+        existing = {}
+        for i in range(parent.childCount()):
+            ch = parent.child(i)
+            k = ch.data(0, Qt.UserRole)
+            if k:
+                existing[k] = ch
+
+        desired = []
+        want = set()
+        for cli in players:
+            pname = cli.get("name", "?")
+            key = f"{server_key}|PLAYER|{pname}"
+            want.add(key)
+
+            ch = existing.get(key)
+            if ch is None:
+                self._add_player_node(parent, cli, info, address, server_key)
+                ch = self._item_map.get(key)
+            else:
+                self._update_player_node(ch, cli, info, address, server_key)
+
+            if ch is not None:
+                desired.append(ch)
+
+        # 删除已经离开的玩家
+        for k, ch in list(existing.items()):
+            if k not in want:
+                idx = parent.indexOfChild(ch)
+                if idx >= 0:
+                    parent.takeChild(idx)
+                self._item_map.pop(k, None)
+
+        # 保持按分数排序后的顺序
+        for idx, ch in enumerate(desired):
+            cur = parent.indexOfChild(ch)
+            if cur != idx:
+                parent.takeChild(cur)
+                parent.insertChild(idx, ch)
+
+
+    def _update_player_node(self, p_item, cli, srv_info, address, server_key):
+        """原地更新玩家节点；所有字段都先比较，没变不触发重绘"""
+        pname = cli.get("name", "?")
+        team = cli.get("team", 0)
+        clan = (cli.get("clan") or "").strip()
+        afk = bool(cli.get("afk", False))
+
+        values = {
+            0: f"  {pname}",
+            1: f"Team {team}" if team else "",
+            2: clan,
+            3: "挂机" if afk else "",
+        }
+        for col, text in values.items():
+            if p_item.text(col) != text:
+                p_item.setText(col, text)
+
+        f0 = QFont(self.tree.font())
+        f0.setBold(pname == self.main_player)
+        f0.setItalic(pname in self.fav_players and pname != self.main_player)
+        if p_item.font(0) != f0:
+            p_item.setFont(0, f0)
+
+        if pname == self.main_player:
+            self._set_item_fg(p_item, 0, QColor("#FF6B6B"))
+        elif pname in self.fav_players:
+            self._set_item_fg(p_item, 0, FAV_PLAYER_COLOR)
+        else:
+            self._set_item_fg(p_item, 0, None)
+
+        f3 = QFont(self.tree.font())
+        f3.setBold(afk)
+        if p_item.font(3) != f3:
+            p_item.setFont(3, f3)
+
+        self._set_item_fg(
+            p_item, 3, QColor("#ff4d4f") if afk else None
+        )
+
+        brush = self._team_brush(team)
+        for col in range(6):
+            self._set_item_bg(p_item, col, brush)
+
+        s_name, _, _ = skin_loader.skin_summary(cli.get("skin"))
+        tips = {
+            0: (
+                f"{pname}\n战队: {clan or '—'}\n队伍: {team or '无队伍'}\n"
+                f"状态: {'挂机' if afk else '正常'}\n"
+                f"皮肤: {s_name or '默认'}"
+            ),
+            1: f"队伍 {team}" if team else "",
+            2: f"战队：{clan}" if clan else "",
+            3: "该玩家当前处于挂机状态" if afk else "",
+        }
+        for col, text in tips.items():
+            if p_item.toolTip(col) != text:
+                p_item.setToolTip(col, text)
+
+        key = f"{server_key}|PLAYER|{pname}"
+        if p_item.data(0, Qt.UserRole) != key:
+            p_item.setData(0, Qt.UserRole, key)
+
+        payload = {
+            "type": "player",
+            "data": cli,
+            "server": srv_info,
+            "address": address,
+        }
+        if p_item.data(0, Qt.UserRole + 1) != payload:
+            p_item.setData(0, Qt.UserRole + 1, payload)
+
+
     @staticmethod
     def _apply_non_ddnet_style(item):
-        """非 DDraceNetwork 地图：第 2 列红色小字"""
+        """非 DDraceNetwork 地图：第 2 列红色小字（幂等，不会每次刷新继续缩小）"""
         try:
-            f = item.font(1)
+            tw = item.treeWidget()
+            f = QFont(tw.font()) if tw is not None else QFont(item.font(1))
+
             size = f.pointSizeF()
             if size > 0:
                 f.setPointSizeF(max(7.0, size - 1.5))
@@ -1849,44 +2262,253 @@ QMenu::item:selected {{ background-color: {accent}; color: #ffffff; }}
                 px = f.pixelSize()
                 if px > 0:
                     f.setPixelSize(max(9, px - 2))
-            item.setFont(1, f)
-            item.setForeground(1, QColor("#e74c3c"))
+
+            if item.font(1) != f:
+                item.setFont(1, f)
+
+            color = QColor("#e74c3c")
+            if item.foreground(1).color() != color:
+                item.setForeground(1, color)
         except RuntimeError:
             pass
+
 
     def _non_ddnet_text(self, map_name):
         """非 DDNet 地图：标签直接接在地图名后面，由 delegate 自动换行"""
         return f"{map_name}（非 DDraceNetwork）"
 
     def _map_cell_text(self, map_name, meta=None, game_type=None):
-        """列 1 的文字：地图名 | 类型(中文) | 分数 | 星级
-        meta 为 None = 还没爬；meta 里没有 type = 不是 DDNet 地图
-        """
+        """列 1 文字：地图名 | 类型 | 分数 | 星级；当前档案完成过则加 ✅ 和完成时间"""
         if meta is None:
             if game_type and game_type.lower() != "ddracenetwork":
                 return self._non_ddnet_text(map_name)
-            return map_name
-        mtype = meta.get("type")
-        if not mtype:
-            return self._non_ddnet_text(map_name)
-        points = meta.get("points", "?")
-        diff = meta.get("difficulty")
-        if isinstance(diff, int) and diff >= 0:
-            stars = "★" * diff + "☆" * (5 - diff)
+            text = map_name
         else:
-            stars = "?"
-        return f"{map_name}  |  {type_label(mtype)}  |  {points}分  |  {stars}"
+            mtype = meta.get("type")
+            if not mtype:
+                return self._non_ddnet_text(map_name)
+            points = meta.get("points", "?")
+            diff = meta.get("difficulty")
+            if isinstance(diff, int) and diff >= 0:
+                stars = "★" * diff + "☆" * (5 - diff)
+            else:
+                stars = "?"
+            text = f"{map_name}  |  {type_label(mtype)}  |  {points}分  |  {stars}"
+
+        md = self._profile_map_info(map_name)
+        if md:
+            try:
+                t = float(md.get("time") or 0)
+            except (TypeError, ValueError):
+                t = 0.0
+            text = f"✅ {text}  ·  完成 {self._fmt_time_short(t)}"
+        return text
+
+    @staticmethod
+    def _fmt_time(sec):
+        """12.34秒 / 123.45秒 (2分3.45秒) / 3725.50秒 (1小时2分5.50秒)"""
+        try:
+            s = float(sec or 0)
+        except (TypeError, ValueError):
+            return "—"
+        if s < 60:
+            return f"{s:.2f}秒"
+        h = int(s // 3600)
+        m = int((s % 3600) // 60)
+        r = s % 60
+        if h:
+            core = f"{h}小时{m}分{r:.2f}秒"
+        else:
+            core = f"{m}分{r:.2f}秒"
+        return f"{s:.2f}秒 ({core})"
+
+    @staticmethod
+    def _fmt_time_short(sec):
+        """只显示时分秒：12.34秒 / 2分3.45秒 / 1小时2分5.50秒"""
+        try:
+            s = float(sec or 0)
+        except (TypeError, ValueError):
+            return "—"
+        if s < 60:
+            return f"{s:.2f}秒"
+        h = int(s // 3600)
+        m = int((s % 3600) // 60)
+        r = s % 60
+        if h:
+            return f"{h}小时{m}分{r:.2f}秒"
+        return f"{m}分{r:.2f}秒"
+
+    def _build_profile_map_index(self):
+        """当前档案中已完成的地图 → 最快完成信息"""
+        idx = {}
+        for tdata in (self.player_data or {}).get("types", {}).values():
+            for mk, md in (tdata.get("maps") or {}).items():
+                if isinstance(md, dict) and md.get("finishes", 0) > 0:
+                    try:
+                        key = unescape_map_name(str(mk)).casefold()
+                    except Exception:
+                        key = str(mk).casefold()
+                    idx[key] = md
+        self._profile_map_index = idx
+
+    def _profile_map_info(self, map_name):
+        if not map_name:
+            return None
+        try:
+            key = unescape_map_name(str(map_name)).casefold()
+        except Exception:
+            key = str(map_name).casefold()
+        return getattr(self, "_profile_map_index", {}).get(key)
+
+    def _refresh_server_map_texts(self):
+        """档案切换后只改服务器树第 1 列文字，不重建整棵树"""
+        for name, items in list(self._map_items.items()):
+            meta = map_meta_memory.get(name)
+            text = self._map_cell_text(name, meta)
+            tip = map_tooltip(name, meta)
+            for it in list(items):
+                try:
+                    it.setText(1, text)
+                    it.setToolTip(1, tip)
+                except RuntimeError:
+                    pass
+
+    def _goto_profile_map(self, map_name, quiet=False):
+        """在右侧档案树中定位到指定地图；返回是否找到"""
+        if not map_name:
+            return False
+        if not self.player_data:
+            if not quiet:
+                self.status_label.setText("当前档案尚未加载")
+            return False
+        self.right_tabs.setCurrentIndex(0)
+        try:
+            norm = unescape_map_name(str(map_name)).casefold()
+        except Exception:
+            norm = str(map_name).casefold()
+
+        def find_items():
+            for k, v in self._ptree_items.items():
+                try:
+                    if unescape_map_name(str(k)).casefold() == norm:
+                        return v
+                except Exception:
+                    if str(k).casefold() == norm:
+                        return v
+            return []
+
+        items = find_items()
+        if not items and self._profile_map_info(map_name):
+            self._refresh_player_tree()
+            items = find_items()
+        if not items:
+            if not quiet:
+                self.status_label.setText(f"当前档案中没有地图：{map_name}")
+            return False
+        it = items[0]
+        p = it.parent()
+        while p is not None:
+            p.setExpanded(True)
+            p = p.parent()
+        self.player_tree.setCurrentItem(it)
+        self.player_tree.scrollToItem(it, QTreeWidget.PositionAtCenter)
+        self.status_label.setText(f"已跳到档案地图：{map_name}")
+        return True
+
+    def _goto_player_map(self, pname, map_name):
+        """右键玩家 → 自动查看该玩家档案并定位地图"""
+        if not pname or not map_name:
+            return
+        self._pending_profile_map_jump = (pname, map_name)
+
+        if pname == self.current_player:
+            if self.player_data:
+                self._pending_profile_map_jump = None
+                if not self._goto_profile_map(map_name, quiet=True):
+                    self.status_label.setText(f"{pname} 没有完成该地图：{map_name}")
+            else:
+                self.status_label.setText(f"正在加载 {pname} 的档案...")
+            return
+
+        self._switch_player(pname)
+
+
+    @staticmethod
+    def _team_brush(team):
+        """队伍 1-127 用黄金角生成可分辨背景色；0/无效返回 None"""
+        try:
+            t = int(team)
+        except (TypeError, ValueError):
+            return None
+        if t <= 0:
+            return None
+        hue = int((t * 137.508) % 360)
+        return QBrush(QColor.fromHsv(hue, 170, 235, 120))
+
+
+    @staticmethod
+    def _set_item_fg(item, col, color):
+        target = QBrush(color) if color is not None else QBrush()
+        if item.foreground(col) == target:
+            return
+        if color is None:
+            item.setData(col, Qt.ForegroundRole, None)
+        else:
+            item.setForeground(col, color)
+
+    @staticmethod
+    def _set_item_bg(item, col, brush):
+        target = brush if brush is not None else QBrush()
+        if item.background(col) == target:
+            return
+        if brush is None:
+            item.setData(col, Qt.BackgroundRole, None)
+        else:
+            item.setBackground(col, brush)
+
+
+
+    @staticmethod
+    def _clean_address(addr):
+        """只去掉开头的 tw-0.6+udp:// / tw-0.7+udp:// / tw+udp://，中间内容保持原样"""
+        a = (addr or "").strip()
+        low = a.lower()
+        for pfx in ("tw-0.6+udp://", "tw-0.7+udp://", "tw+udp://"):
+            if low.startswith(pfx):
+                return a[len(pfx):]
+        return a
+
 
     def _add_player_node(self, parent_item, cli, srv_info, address, server_key):
         pname = cli.get("name", "?")
-        score = cli.get("score", 0)
         team = cli.get("team", 0)
+        clan = (cli.get("clan") or "").strip()
+        afk = bool(cli.get("afk", False))
 
         p_item = QTreeWidgetItem()
         p_item.setText(0, f"  {pname}")
+
         if team:
             p_item.setText(1, f"Team {team}")
-        p_item.setText(3, str(score))
+            p_item.setToolTip(1, f"队伍 {team}")
+
+        if clan:
+            # 战队放在「人数 / 战队」列，不加 []
+            p_item.setText(2, clan)
+            p_item.setToolTip(2, f"战队：{clan}")
+
+        if afk:
+            p_item.setText(3, "挂机")
+            p_item.setForeground(3, QColor("#ff4d4f"))
+            f = p_item.font(3)
+            f.setBold(True)
+            p_item.setFont(3, f)
+            p_item.setToolTip(3, "该玩家当前处于挂机状态")
+
+        brush = self._team_brush(team)
+        if brush is not None:
+            for col in range(6):
+                p_item.setBackground(col, brush)
 
         if pname and pname == self.main_player:
             p_item.setForeground(0, QColor("#FF6B6B"))
@@ -1903,7 +2525,8 @@ QMenu::item:selected {{ background-color: {accent}; color: #ffffff; }}
         s_name, _, _ = skin_loader.skin_summary(cli.get("skin"))
         p_item.setToolTip(
             0,
-            f"{pname}\n战队: {(cli.get('clan') or '').strip() or '—'}\n"
+            f"{pname}\n战队: {clan or '—'}\n队伍: {team or '无队伍'}\n"
+            f"状态: {'挂机' if afk else '正常'}\n"
             f"皮肤: {s_name or '默认'}",
         )
 
@@ -1915,6 +2538,8 @@ QMenu::item:selected {{ background-color: {accent}; color: #ffffff; }}
         )
         parent_item.addChild(p_item)
         self._item_map[player_key] = p_item
+
+
 
     # ---------- 视口位置存取（无感刷新用） ----------
     @staticmethod
@@ -2106,10 +2731,17 @@ QMenu::item:selected {{ background-color: {accent}; color: #ffffff; }}
                 act.triggered.connect(
                     lambda checked=False, m=map_name: self._copy_text(m)
                 )
+                act = menu.addAction(f"📄 在档案中定位地图: {map_name}")
+                act.triggered.connect(
+                    lambda checked=False, m=map_name: self._goto_profile_map(m)
+                )
             addr = payload.get("address", "")
             if addr:
                 act = menu.addAction("📋 复制服务器地址")
-                act.triggered.connect(lambda checked=False, a=addr: self._copy_text(a))
+                act.triggered.connect(
+                    lambda checked=False, a=addr:
+                    self._copy_text(self._clean_address(a))
+                )
             name = info.get("name", "")
             if name:
                 act = menu.addAction("📋 复制服务器名")
@@ -2159,6 +2791,11 @@ QMenu::item:selected {{ background-color: {accent}; color: #ffffff; }}
                 act.triggered.connect(
                     lambda checked=False, m=map_name: self._copy_text(m)
                 )
+                act = menu.addAction(f"📄 在档案中定位地图: {map_name}")
+                act.triggered.connect(
+                    lambda checked=False, n=pname, m=map_name:
+                    self._goto_player_map(n, m)
+                )
             if pname:
                 act = menu.addAction(f"📋 复制玩家名: {pname}")
                 act.triggered.connect(lambda checked=False, n=pname: self._copy_text(n))
@@ -2197,7 +2834,7 @@ QMenu::item:selected {{ background-color: {accent}; color: #ffffff; }}
         menu.addSeparator()
 
         if key.startswith("map:"):
-            map_name = key[4:]
+            map_name = key[4:].split("#", 1)[0]
             act = menu.addAction(f"🌐 查看此地图: {map_name}")
             act.triggered.connect(lambda checked=False, m=map_name: self._open_map(m))
             label = "❌ 取消收藏地图" if map_name in self.fav_maps else "⭐ 收藏此地图"
@@ -2572,7 +3209,7 @@ QMenu::item:selected {{ background-color: {accent}; color: #ffffff; }}
                 addr = key[5:]
                 ms = self.server_ping.get(addr, None)
                 item.setText(
-                    4, f"{ms:.0f} ms" if ms and ms > 0 else ("超时" if ms == -1 else "")
+                    5, f"{ms:.0f} ms" if ms and ms > 0 else ("超时" if ms == -1 else "")
                 )
             for i in range(item.childCount()):
                 walk(item.child(i))
@@ -2580,34 +3217,37 @@ QMenu::item:selected {{ background-color: {accent}; color: #ffffff; }}
         for i in range(self.tree.topLevelItemCount()):
             walk(self.tree.topLevelItem(i))
 
-    # ========== 档案树 ==========
-    def _refresh_player_tree(self):
-        expanded = set()
 
-        def save(it):
-            if it.isExpanded():
-                k = it.data(0, Qt.UserRole)
-                if k:
-                    expanded.add(k)
+    def _find_ptree_item_by_key(self, key):
+        """在右侧档案树里按 UserRole key 查找节点"""
+        if not key:
+            return None
+
+        def walk(it):
+            if it.data(0, Qt.UserRole) == key:
+                return it
             for i in range(it.childCount()):
-                save(it.child(i))
+                r = walk(it.child(i))
+                if r is not None:
+                    return r
+            return None
 
         for i in range(self.player_tree.topLevelItemCount()):
-            save(self.player_tree.topLevelItem(i))
-        view = self._capture_view(self.player_tree)
-        self.player_tree.setUpdatesEnabled(False)
-        self.player_tree.clear()
-        self._ptree_items.clear()  # 新增，必须加，否则持有已销毁的 item
+            r = walk(self.player_tree.topLevelItem(i))
+            if r is not None:
+                return r
+        return None
 
-        pd = self.player_data
-        if not pd:
-            self._pending_scan.start()
-            self.player_tree.setUpdatesEnabled(True)
-            return
 
+
+
+    def _build_profile_tree_model(self, pd):
+        """把玩家数据显示结构转换成档案树模型；同 key 节点会被原地复用"""
+        models = []
         types = pd.get("types") or {}
-        total_finished = 0
+
         type_map_counts = {}
+        total_finished = 0
         for type_name, type_data in types.items():
             maps = type_data.get("maps", {}) or {}
             finished = {
@@ -2618,122 +3258,130 @@ QMenu::item:selected {{ background-color: {accent}; color: #ffffff; }}
             type_map_counts[type_name] = len(finished)
             total_finished += len(finished)
 
-        overview = QTreeWidgetItem(["📊 总览", "", "", ""])
-        overview.setData(0, Qt.UserRole, "overview")
-        overview.setExpanded(True)
+        # ---------- 总览 ----------
         points = pd.get("points", {})
-        self._row(overview, "总排名", points.get("rank"))
-        self._row(overview, "总分数", points.get("points"))
-        self._row(overview, "可获得最大分数", points.get("total"))
-        self._row(overview, "已完成地图总数", f"{total_finished} 张")
-        self._row(
-            overview, "常用服务器", pd.get("favorite_server", {}).get("server", "?")
-        )
+        ov_children = []
+
+        def add_ov(label, value):
+            ov_children.append({
+                "key": f"overview:{label}",
+                "texts": [f"  {label}", str(value), "", ""],
+            })
+
+        add_ov("总排名", points.get("rank"))
+        add_ov("总分数", points.get("points"))
+        add_ov("可获得最大分数", points.get("total"))
+        add_ov("已完成地图总数", f"{total_finished} 张")
+        add_ov("常用服务器", pd.get("favorite_server", {}).get("server", "?"))
+
         if pd.get("hours_played_past_365_days"):
-            self._row(
-                overview, "近一年时长", f"{pd.get('hours_played_past_365_days')} 小时"
-            )
+            add_ov("近一年时长", f"{pd.get('hours_played_past_365_days')} 小时")
         if pd.get("deleted_ranks"):
-            self._row(overview, "被删除记录", f"{len(pd['deleted_ranks'])} 条")
+            add_ov("被删除记录", f"{len(pd['deleted_ranks'])} 条")
 
         ff = pd.get("first_finish", {})
         if ff:
             ts = datetime.fromtimestamp(ff.get("timestamp", 0)).strftime("%Y-%m-%d")
-            self._row(
-                overview,
+            add_ov(
                 "首次完成",
                 f"{unescape_map_name(ff.get('map', '?'))}  "
                 f"{self._fmt_time(ff.get('time', 0))}  ({ts})",
             )
 
-        self.player_tree.addTopLevelItem(overview)
+        models.append({
+            "key": "overview",
+            "texts": ["📊 总览", "", "", ""],
+            "expanded": True,
+            "children": ov_children,
+        })
 
-        tn = QTreeWidgetItem(["📅 时间维度", "", "", ""])
-        tn.setData(0, Qt.UserRole, "time")
-        tn.setExpanded(True)
+        # ---------- 时间维度 ----------
+        tn_children = []
         for label, key in [
             ("上周", "points_last_week"),
             ("上月", "points_last_month"),
             ("去年", "points_last_year"),
         ]:
             d = pd.get(key, {}) or {}
-            tn.addChild(
-                QTreeWidgetItem(
-                    [
-                        f"  {label}",
-                        f"排名 {d.get('rank', '?')}",
-                        f"分数 {d.get('points', '?')}",
-                        "",
-                    ]
-                )
-            )
-        self.player_tree.addTopLevelItem(tn)
+            tn_children.append({
+                "key": f"time:{key}",
+                "texts": [
+                    f"  {label}",
+                    f"排名 {d.get('rank', '?')}",
+                    f"分数 {d.get('points', '?')}",
+                    "",
+                ],
+            })
+        models.append({
+            "key": "time",
+            "texts": ["📅 时间维度", "", "", ""],
+            "expanded": False,
+            "children": tn_children,
+        })
+
+        # ---------- 活跃度 ----------
         act = pd.get("activity") or []
         if act:
-            an = QTreeWidgetItem(["📈 活跃度", "", "", ""])
-            an.setData(0, Qt.UserRole, "activity")
-            an.setExpanded(False)
             by_month = {}
             for row in act:
                 d = str(row.get("date") or "")
                 h = float(row.get("hours_played") or 0)
                 if len(d) >= 7:
                     by_month[d[:7]] = by_month.get(d[:7], 0.0) + h
+
+            an_children = []
             for ym in sorted(by_month)[-12:]:
-                an.addChild(
-                    QTreeWidgetItem([f"  {ym}", f"{by_month[ym]:.0f} 小时", "", ""])
-                )
+                an_children.append({
+                    "key": f"activity:{ym}",
+                    "texts": [f"  {ym}", f"{by_month[ym]:.0f} 小时", "", ""],
+                })
+
             total365 = pd.get("hours_played_past_365_days")
             if total365:
-                an.addChild(
-                    QTreeWidgetItem(["  近 365 天", f"{total365} 小时", "", ""])
-                )
-            self.player_tree.addTopLevelItem(an)
+                an_children.append({
+                    "key": "activity:365",
+                    "texts": ["  近 365 天", f"{total365} 小时", "", ""],
+                })
 
+            models.append({
+                "key": "activity",
+                "texts": ["📈 活跃度", "", "", ""],
+                "expanded": False,
+                "children": an_children,
+            })
+
+        # ---------- 被删除记录 ----------
         dr = pd.get("deleted_ranks") or []
         if dr:
-            dn = QTreeWidgetItem(["🗑 被删除记录", "", "", ""])
-            dn.setData(0, Qt.UserRole, "deleted")
-            dn.setExpanded(False)
-            for r in dr[:100]:
-                ts = datetime.fromtimestamp(float(r.get("timestamp") or 0)).strftime(
-                    "%Y-%m-%d"
-                )
-                dt = datetime.fromtimestamp(float(r.get("deleted_at") or 0)).strftime(
-                    "%Y-%m-%d"
-                )
-                dn.addChild(
-                    QTreeWidgetItem(
-                        [
-                            f"  {unescape_map_name(r.get('map', '?'))}",
-                            self._fmt_time(r.get("time")),
-                            f"完成 {ts}",
-                            f"删除 {dt}",
-                        ]
-                    )
-                )
-            self.player_tree.addTopLevelItem(dn)
+            dn_children = []
+            for idx, r in enumerate(dr[:100]):
+                ts = datetime.fromtimestamp(
+                    float(r.get("timestamp") or 0)
+                ).strftime("%Y-%m-%d")
+                dt = datetime.fromtimestamp(
+                    float(r.get("deleted_at") or 0)
+                ).strftime("%Y-%m-%d")
+                dn_children.append({
+                    "key": f"deleted:{idx}",
+                    "texts": [
+                        f"  {unescape_map_name(r.get('map', '?'))}",
+                        self._fmt_time(r.get("time")),
+                        f"完成 {ts}",
+                        f"删除 {dt}",
+                    ],
+                })
+            models.append({
+                "key": "deleted",
+                "texts": ["🗑 被删除记录", "", "", ""],
+                "expanded": False,
+                "children": dn_children,
+            })
 
+        # ---------- 类型 / 地图 ----------
         for type_name, type_data in types.items():
             tp = type_data.get("points") or {}
             count = type_map_counts.get(type_name, 0)
-            t = QTreeWidgetItem(
-                [
-                    f"🎮 {type_label(type_name)}",
-                    f"排名 {tp.get('rank', '?')}",
-                    f"分数 {tp.get('points', '?')} / 最大 {tp.get('total', '?')}",
-                    f"已完成 {count} 张地图",
-                ]
-            )
-            t.setData(0, Qt.UserRole, f"type:{type_name}")
-            t.setToolTip(0, type_tooltip(type_name))  # 中文说明
-
-            t.setToolTip(
-                2,
-                f"当前获得 {tp.get('points', '?')} 分 / 可获得最大 {tp.get('total', '?')} 分",
-            )
-            t.setToolTip(3, f"该类型下已完成 {count} 张地图")
-            t.setExpanded(False)
+            t_children = []
 
             maps = type_data.get("maps", {}) or {}
             finished = {
@@ -2741,87 +3389,228 @@ QMenu::item:selected {{ background-color: {accent}; color: #ffffff; }}
                 for k, v in maps.items()
                 if isinstance(v, dict) and v.get("finishes", 0) > 0
             }
+
             for map_key, md in sorted(
                 finished.items(), key=lambda x: -x[1].get("points", 0)
             ):
                 map_name = unescape_map_name(map_key)
-                child = QTreeWidgetItem(
-                    [
+                tip = map_tooltip(map_name, map_meta_memory.get(map_name))
+                if md.get("total_finishes"):
+                    tip += f"\n全服完成: {md['total_finishes']} 次"
+                if md.get("first_finish"):
+                    ft = datetime.fromtimestamp(
+                        float(md["first_finish"])
+                    ).strftime("%Y-%m-%d")
+                    tip += f"\n你的首次完成: {ft}"
+                if md.get("team_rank"):
+                    tip += f"\n团队排名: {md['team_rank']}"
+
+                t_children.append({
+                    "key": f"map:{map_name}",
+                    "texts": [
                         f"  {map_name}",
                         f"排名 {md.get('rank', '?')}",
                         f"分数 {md.get('points', '?')}",
                         f"{md.get('finishes', 0)} 次完成 · "
                         f"{self._fmt_time(md.get('time', 0))}",
-                    ]
-                )
-                child.setData(0, Qt.UserRole, f"map:{map_name}")
-                tip = map_tooltip(map_name, map_meta_memory.get(map_name))
-                if md.get("total_finishes"):
-                    tip += f"\n全服完成: {md['total_finishes']} 次"
-                if md.get("first_finish"):
-                    ft = datetime.fromtimestamp(float(md["first_finish"])).strftime(
-                        "%Y-%m-%d"
-                    )
-                    tip += f"\n你的首次完成: {ft}"
-                if md.get("team_rank"):
-                    tip += f"\n团队排名: {md['team_rank']}"
-                child.setToolTip(0, tip)
-                # 不在这里挂图标：展开 + 滚入视口才处理
-                t.addChild(child)
-                self._ptree_items.setdefault(map_name, []).append(child)
+                    ],
+                    "tooltips": {0: tip},
+                })
 
-            self.player_tree.addTopLevelItem(t)
+            models.append({
+                "key": f"type:{type_name}",
+                "texts": [
+                    f"🎮 {type_label(type_name)}",
+                    f"排名 {tp.get('rank', '?')}",
+                    f"分数 {tp.get('points', '?')} / 最大 {tp.get('total', '?')}",
+                    f"已完成 {count} 张地图",
+                ],
+                "expanded": False,
+                "tooltips": {
+                    0: type_tooltip(type_name),
+                    2: f"当前获得 {tp.get('points', '?')} 分 / "
+                       f"可获得最大 {tp.get('total', '?')} 分",
+                    3: f"该类型下已完成 {count} 张地图",
+                },
+                "children": t_children,
+            })
 
-        rc = QTreeWidgetItem(["🕒 最近完成", "", "", ""])
-        rc.setData(0, Qt.UserRole, "recent")
-        rc.setExpanded(False)
-        for f in pd.get("last_finishes", []) or []:
-            ts = datetime.fromtimestamp(f.get("timestamp", 0)).strftime("%m-%d %H:%M")
+        # ---------- 最近完成 ----------
+        rc_children = []
+        for idx, f in enumerate(pd.get("last_finishes", []) or []):
+            ts = datetime.fromtimestamp(f.get("timestamp", 0)).strftime(
+                "%m-%d %H:%M"
+            )
             mname = unescape_map_name(f.get("map", "?"))
-            child = QTreeWidgetItem(
-                [
+            rc_children.append({
+                # #idx 只用于区分同一地图多次完成；显示/查找时会被截掉
+                "key": f"map:{mname}#{idx}",
+                "texts": [
                     f"  {mname}",
                     f.get("type", ""),
                     self._fmt_time(f.get("time", 0)),
                     f"{f.get('country', '')}  {ts}",
-                ]
-            )
-            child.setData(0, Qt.UserRole, f"map:{mname}")
-            rc.addChild(child)
-            self._ptree_items.setdefault(mname, []).append(child)
-        self.player_tree.addTopLevelItem(rc)
+                ],
+            })
+        models.append({
+            "key": "recent",
+            "texts": ["🕒 最近完成", "", "", ""],
+            "expanded": False,
+            "children": rc_children,
+        })
 
-        pt = QTreeWidgetItem(["🤝 常用伙伴", "", "", ""])
-        pt.setData(0, Qt.UserRole, "partners")
-        pt.setExpanded(False)
-        for p in pd.get("favorite_partners", []) or []:
-            pt.addChild(
-                QTreeWidgetItem(
-                    [f"  {p.get('name', '?')}", f"{p.get('finishes', 0)} 次", "", ""]
+        # ---------- 常用伙伴 ----------
+        pt_children = []
+        for idx, p in enumerate(pd.get("favorite_partners", []) or []):
+            pt_children.append({
+                "key": f"partner:{idx}:{p.get('name', '?')}",
+                "texts": [
+                    f"  {p.get('name', '?')}",
+                    f"{p.get('finishes', 0)} 次",
+                    "",
+                    "",
+                ],
+            })
+        models.append({
+            "key": "partners",
+            "texts": ["🤝 常用伙伴", "", "", ""],
+            "expanded": False,
+            "children": pt_children,
+        })
+
+        return models
+
+
+
+    def _sync_profile_nodes(self, parent, desired):
+        """按 key 原地同步档案树节点，不 clear、不重建整棵树"""
+        is_tree = isinstance(parent, QTreeWidget)
+        count = (
+            parent.topLevelItemCount() if is_tree else parent.childCount()
+        )
+
+        def get_child(i):
+            return parent.topLevelItem(i) if is_tree else parent.child(i)
+
+        existing = {}
+        for i in range(count):
+            ch = get_child(i)
+            k = ch.data(0, Qt.UserRole)
+            if k:
+                existing[k] = ch
+
+        want = {n["key"] for n in desired}
+
+        # 删除不再需要的节点
+        for i in range(count - 1, -1, -1):
+            ch = get_child(i)
+            k = ch.data(0, Qt.UserRole)
+            if k not in want:
+                if is_tree:
+                    parent.takeTopLevelItem(i)
+                else:
+                    parent.takeChild(i)
+                if k:
+                    existing.pop(k, None)
+
+        # 按目标顺序更新 / 新建 / 移动
+        for idx, node in enumerate(desired):
+            key = node["key"]
+            it = existing.get(key)
+
+            if it is None:
+                it = QTreeWidgetItem(node.get("texts", ["", "", "", ""]))
+                it.setData(0, Qt.UserRole, key)
+
+                if is_tree:
+                    parent.insertTopLevelItem(idx, it)
+                else:
+                    parent.insertChild(idx, it)
+
+                if node.get("expanded"):
+                    it.setExpanded(True)
+            else:
+                for col, text in enumerate(node.get("texts", [])):
+                    if it.text(col) != text:
+                        it.setText(col, text)
+
+                cur = (
+                    parent.indexOfTopLevelItem(it)
+                    if is_tree
+                    else parent.indexOfChild(it)
                 )
-            )
-        self.player_tree.addTopLevelItem(pt)
+                if cur != idx:
+                    if is_tree:
+                        parent.takeTopLevelItem(cur)
+                        parent.insertTopLevelItem(idx, it)
+                    else:
+                        parent.takeChild(cur)
+                        parent.insertChild(idx, it)
 
-        def restore(it):
-            if it.data(0, Qt.UserRole) in expanded:
-                it.setExpanded(True)
+            for col, tip in (node.get("tooltips") or {}).items():
+                if it.toolTip(col) != tip:
+                    it.setToolTip(col, tip)
+
+            children = node.get("children") or []
+            if children:
+                self._sync_profile_nodes(it, children)
+            elif it.childCount():
+                it.takeChildren()
+
+
+
+    def _collect_ptree_map_items(self):
+        """同步后重建 map 名称 → 档案树节点 的索引"""
+        self._ptree_items.clear()
+
+        def walk(it):
+            k = it.data(0, Qt.UserRole) or ""
+            if isinstance(k, str) and k.startswith("map:"):
+                name = k[4:].split("#", 1)[0]
+                self._ptree_items.setdefault(name, []).append(it)
             for i in range(it.childCount()):
-                restore(it.child(i))
+                walk(it.child(i))
 
         for i in range(self.player_tree.topLevelItemCount()):
-            restore(self.player_tree.topLevelItem(i))
-        self._restore_view(self.player_tree, *view)
-        self._enqueue_expanded_ptree_thumbs()
+            walk(self.player_tree.topLevelItem(i))
+
+
+
+
+    # ========== 档案树 ==========
+    def _refresh_player_tree(self):
+        pd = self.player_data
+        desired = self._build_profile_tree_model(pd) if pd else []
+
+        self.player_tree.setUpdatesEnabled(False)
+        self.player_tree.viewport().setUpdatesEnabled(False)
+        self.player_tree.setAnimated(False)
+        self.player_tree.blockSignals(True)
+        try:
+            self._sync_profile_nodes(self.player_tree, desired)
+            self._collect_ptree_map_items()
+        finally:
+            self.player_tree.blockSignals(False)
+            self.player_tree.setAnimated(
+                bool(self.settings.get("tree_animated", True))
+            )
+            self.player_tree.viewport().setUpdatesEnabled(True)
+            self.player_tree.setUpdatesEnabled(True)
+
         self._ptree_search_reset()
         self._apply_ptree_sort()
-        self.player_tree.setUpdatesEnabled(True)
+        self._enqueue_expanded_ptree_thumbs()
+
+
+
+
 
     def _on_player_tree_expanded(self, item):
         """展开类型节点时，把该组地图排到 PRIO_NEAR（比后台批量优先）"""
         for i in range(item.childCount()):
             k = item.child(i).data(0, Qt.UserRole) or ""
             if isinstance(k, str) and k.startswith("map:"):
-                name = k[4:]
+                name = k[4:].split("#", 1)[0]
                 if self._icon_from_cache(name) is None:
                     self._request_thumb(name, priority=PRIO_NEAR)
         self._pending_scan.start()
@@ -2925,13 +3714,20 @@ QMenu::item:selected {{ background-color: {accent}; color: #ffffff; }}
         mode = self.ptree_sort_combo.currentData() or "default"
         if mode == "default":
             return
-        self.player_tree.setUpdatesEnabled(False)
+
+        # 外层可能已经 setUpdatesEnabled(False)，这里只恢复到自己进来时的状态
+        was_updating = self.player_tree.updatesEnabled()
+        if was_updating:
+            self.player_tree.setUpdatesEnabled(False)
         try:
             for i in range(self.player_tree.topLevelItemCount()):
                 top = self.player_tree.topLevelItem(i)
                 if top.childCount() < 2:
                     continue
-                kids = [top.child(j) for j in range(top.childCount())]
+
+                old_kids = [top.child(j) for j in range(top.childCount())]
+                kids = list(old_kids)
+
                 if mode == "name":
                     kids.sort(key=lambda it: it.text(0).strip().lower())
                 elif mode == "rank":
@@ -2942,10 +3738,17 @@ QMenu::item:selected {{ background-color: {accent}; color: #ffffff; }}
                     kids.sort(key=lambda it: -self._num_after(it.text(3)))
                 else:
                     continue
+
+                # 顺序没变就完全不动，避免 takeChildren/addChildren 造成闪烁
+                if kids == old_kids:
+                    continue
+
                 top.takeChildren()
                 top.addChildren(kids)
         finally:
-            self.player_tree.setUpdatesEnabled(True)
+            if was_updating:
+                self.player_tree.setUpdatesEnabled(True)
+
 
     @staticmethod
     def _fmt_time(sec):
@@ -3059,7 +3862,7 @@ QMenu::item:selected {{ background-color: {accent}; color: #ffffff; }}
             f"皮肤: {s_name or '默认'}",
             f"配色: 身体 {s_body.name().upper() if s_body else '默认'} / "
             f"脚 {s_feet.name().upper() if s_feet else '默认'}",
-            f"AFK: {cli.get('afk', False)}",
+            f"AFK: {'挂机' if cli.get('afk') else '否'}",
             "",
             "提示：右键可操作；点击皮肤名或 #颜色值 可复制",
         ]
@@ -3227,7 +4030,7 @@ QMenu::item:selected {{ background-color: {accent}; color: #ffffff; }}
             return name
         k = item.data(0, Qt.UserRole) or ""
         if isinstance(k, str) and k.startswith("map:"):
-            return k[4:]
+            return k[4:].split("#", 1)[0]
         return ""
 
     def _request_thumb(self, name, priority=PRIO_BULK):
@@ -3425,11 +4228,18 @@ QMenu::item:selected {{ background-color: {accent}; color: #ffffff; }}
 
     # ========== 双击地图列 ==========
     def _on_tree_double_clicked(self, item, column):
-        if column != 1:
-            return
-        # 从 item 的数据里取地图名，不再依赖 widget
         payload = item.data(0, Qt.UserRole + 1)
-        if not payload or payload.get("type") != "server":
+        if not payload:
+            return
+
+        # 双击玩家行：跳到右侧对应档案
+        if payload.get("type") == "player":
+            pname = (payload.get("data") or {}).get("name", "")
+            if pname:
+                self._switch_player(pname)
+            return
+
+        if column != 1 or payload.get("type") != "server":
             return
         info = payload.get("info", {})
         mi = info.get("map", {})
@@ -3437,6 +4247,7 @@ QMenu::item:selected {{ background-color: {accent}; color: #ffffff; }}
         if not map_name:
             return
         self._open_map(unescape_map_name(map_name))
+
 
 
     # ========== 托盘 ==========
@@ -3466,9 +4277,192 @@ QMenu::item:selected {{ background-color: {accent}; color: #ffffff; }}
             self.tray.hide()
         QApplication.instance().quit()
 
+    def _save_window_state(self):
+        try:
+            self.settings["win_geometry"] = bytes(
+                self.saveGeometry().toBase64()
+            ).decode("ascii")
+        except Exception:
+            pass
+        try:
+            sp = getattr(self, "main_splitter", None)
+            if sp is not None:
+                self.settings["splitter_state"] = bytes(
+                    sp.saveState().toBase64()
+                ).decode("ascii")
+        except Exception:
+            pass
+        try:
+            key, delta, value = self._capture_view(self.tree)
+            self.settings["tree_top_key"] = key or ""
+            self.settings["tree_top_delta"] = int(delta)
+            self.settings["tree_scroll_value"] = int(value)
+        except Exception:
+            pass
+
+        # 树形列宽
+        try:
+            self.settings["tree_column_widths"] = [
+                int(self.tree.columnWidth(i))
+                for i in range(self.tree.columnCount())
+            ]
+        except Exception:
+            pass
+
+        # 树形表头状态（列宽、列顺序、隐藏列等）
+        try:
+            self.settings["tree_header_state"] = bytes(
+                self.tree.header().saveState().toBase64()
+            ).decode("ascii")
+        except Exception:
+            pass
+
+        # 三个框的分隔位置
+        try:
+            sp = getattr(self, "main_splitter", None)
+            if sp is not None:
+                self.settings["splitter_sizes"] = [int(x) for x in sp.sizes()]
+        except Exception:
+            pass
+
+        # 右侧档案树列宽
+        try:
+            self.settings["player_tree_column_widths"] = [
+                int(self.player_tree.columnWidth(i))
+                for i in range(self.player_tree.columnCount())
+            ]
+        except Exception:
+            pass
+
+        # 右侧档案树表头状态
+        try:
+            self.settings["player_tree_header_state"] = bytes(
+                self.player_tree.header().saveState().toBase64()
+            ).decode("ascii")
+        except Exception:
+            pass
+
+        # 右侧当前标签页
+        try:
+            self.settings["right_tab_index"] = int(self.right_tabs.currentIndex())
+        except Exception:
+            pass
+        try:
+            save_settings(SETTINGS_FILE, self.settings)
+        except Exception:
+            pass
+
+    def _restore_window_state(self):
+        g = self.settings.get("win_geometry")
+        if g:
+            try:
+                self.restoreGeometry(QByteArray.fromBase64(g.encode("ascii")))
+            except Exception:
+                pass
+
+        st = self.settings.get("splitter_state")
+        sp = getattr(self, "main_splitter", None)
+        if st and sp is not None:
+            try:
+                sp.restoreState(QByteArray.fromBase64(st.encode("ascii")))
+            except Exception:
+                pass
+
+        # 树形表头状态
+        hs = self.settings.get("tree_header_state")
+        if hs:
+            try:
+                self.tree.header().restoreState(
+                    QByteArray.fromBase64(hs.encode("ascii"))
+                )
+            except Exception:
+                pass
+
+        # 树形列宽
+        widths = self.settings.get("tree_column_widths")
+        if isinstance(widths, list):
+            for i, w in enumerate(widths[: self.tree.columnCount()]):
+                try:
+                    self.tree.setColumnWidth(i, int(w))
+                except Exception:
+                    pass
+
+        # 三个框的分隔位置
+        sizes = self.settings.get("splitter_sizes")
+        if isinstance(sizes, list) and sp is not None:
+            try:
+                sp.setSizes([int(x) for x in sizes])
+            except Exception:
+                pass
+
+        # 右侧档案树表头状态
+        phs = self.settings.get("player_tree_header_state")
+        if phs:
+            try:
+                self.player_tree.header().restoreState(
+                    QByteArray.fromBase64(phs.encode("ascii"))
+                )
+            except Exception:
+                pass
+
+        # 右侧档案树列宽
+        pwidths = self.settings.get("player_tree_column_widths")
+        if isinstance(pwidths, list):
+            for i, w in enumerate(pwidths[: self.player_tree.columnCount()]):
+                try:
+                    self.player_tree.setColumnWidth(i, int(w))
+                except Exception:
+                    pass
+
+        # 右侧当前标签页
+        try:
+            idx = int(self.settings.get("right_tab_index") or 0)
+            if 0 <= idx < self.right_tabs.count():
+                self.right_tabs.setCurrentIndex(idx)
+        except Exception:
+            pass
+
+        self._saved_tree_top = (
+            self.settings.get("tree_top_key") or "",
+            int(self.settings.get("tree_top_delta") or 0),
+            int(self.settings.get("tree_scroll_value") or 0),
+        )
+        self._tree_top_restored = False
+
+    def _restore_saved_tree_top(self):
+        if getattr(self, "_tree_top_restored", True):
+            return
+        key, delta, value = getattr(self, "_saved_tree_top", ("", 0, 0))
+        if key or value:
+            self._restore_view(self.tree, key, delta, value, self._item_map)
+        self._tree_top_restored = True
+
+
+    def _toggle_detail_pane(self, checked):
+        self.detail.setVisible(bool(checked))
+        self.settings["show_detail"] = bool(checked)
+        save_settings(SETTINGS_FILE, self.settings)
+
+    def _toggle_tree_animation(self, checked):
+        enabled = bool(checked)
+        self.settings["tree_animated"] = enabled
+        for tv in (
+            self.tree,
+            self.player_tree,
+            getattr(self, "fav_players_tree", None),
+            getattr(self, "fav_maps_tree", None),
+        ):
+            if tv is not None:
+                try:
+                    tv.setAnimated(enabled)
+                except Exception:
+                    pass
+        save_settings(SETTINGS_FILE, self.settings)
+
 
     # ========== 关闭窗口 ==========
     def closeEvent(self, event):
+        self._save_window_state()
         try:
             if hasattr(self, "crawler") and self.crawler.isRunning():
                 self.crawler.stop()

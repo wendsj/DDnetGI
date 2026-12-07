@@ -60,6 +60,8 @@ DEFAULTS = {
     "thumb_workers": 3,
     "thumb_gap": 0.30,
     "visible_only": True,
+    "show_detail": True,
+    "tree_animated": True,
     # ---- 上线推送 ----
     "notify_enabled": True,
     "notify_players": [],
@@ -160,6 +162,16 @@ class SettingsDialog(QDialog):
 
         self.visible_check = QCheckBox("只在可见区域加载缩略图")
         self.visible_check.setChecked(bool(settings.get("visible_only", True)))
+
+        self.show_detail_check = QCheckBox("显示中间详情区域")
+        self.show_detail_check.setChecked(
+            bool(settings.get("show_detail", True))
+        )
+
+        self.anim_check = QCheckBox("展开/折叠动画")
+        self.anim_check.setChecked(
+            bool(settings.get("tree_animated", True))
+        )
 
         # ---------- 通知 ----------
         self.notify_check = QCheckBox("启用玩家上线推送（Windows 通知）")
@@ -294,6 +306,8 @@ class SettingsDialog(QDialog):
         form.addRow("缩略图并发数:", self.workers_spin)
         form.addRow("缩略图请求间隔:", self.gap_spin)
         form.addRow("", self.visible_check)
+        form.addRow("", self.show_detail_check)
+        form.addRow("", self.anim_check)
         form.addRow(QLabel("—— 上线推送 ——"))
         form.addRow("", self.notify_check)
         form.addRow("推送好友:", self.notify_info)
@@ -426,6 +440,8 @@ class SettingsDialog(QDialog):
             "thumb_workers": self.workers_spin.value(),
             "thumb_gap": round(self.gap_spin.value(), 2),
             "visible_only": self.visible_check.isChecked(),
+            "show_detail": self.show_detail_check.isChecked(),
+            "tree_animated": self.anim_check.isChecked(),
             "notify_enabled": self.notify_check.isChecked(),
             "notify_players": list(self._notify_players),
             "toast_seconds": self.toast_spin.value(),
