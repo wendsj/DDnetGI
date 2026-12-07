@@ -222,6 +222,16 @@ DDnet_getinfo/
 
 ---
 
+## 下载
+
+#### v2
+- [DDnetGI_win_AMD64](https://qy3.lanzoub.com/iVmdc4iuyyta) (密码:4pi5)
+
+#### v1
+- [DDnetGI_win_AMD64](https://qy3.lanzoub.com/iOB0H4ie582h) (密码:h1so)
+
+---
+
 ## 📄 许可证
 
 本项目基于 **GNU General Public License v3.0（GPLv3）** 发布，详见根目录 [LICENSE](LICENSE)。
