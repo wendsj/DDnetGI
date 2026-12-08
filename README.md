@@ -136,7 +136,7 @@ pip install pyinstaller
 
 ### 2. 带图标打包
 ```powershell
-pyinstaller -F -w -i "res\icon_1.ico" -n DDnetGI "main.py" && Move-Item -Path "dist\DDnetGI.exe" -Destination "." -Force
+pyinstaller -F -w --clean -i "res\icon_1.ico" -n DDnetGI "main.py";Move-Item -Path "dist\DDnetGI.exe" -Destination "." -Force
 ```
 
 ---
